@@ -1,4 +1,8 @@
-"""CPU runtime for Tiny-TRIBE v3 (OnePunchMonk101010/tribev2-distilled).
+"""Runtime for Tiny-TRIBE v3 (OnePunchMonk101010/tribev2-distilled).
+
+prepare() = CPU work (decode, processors); infer() = forward passes on any
+device. app.py runs infer() inside @spaces.GPU so the GPU window holds only
+network compute.
 
 Only `models/encoder_adapter.py` imports this module.
 
@@ -29,6 +33,7 @@ import pickle
 import subprocess
 import types
 import urllib.request
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -46,6 +51,17 @@ TARGET_T = 5
 SR = 16_000
 FRAME = 256
 TEXT_DIM = 384
+
+
+@dataclass
+class PreparedClip:
+    """CPU-prepared inputs for one video; holds no model state (cheap to hand to a GPU worker)."""
+
+    windows: list[tuple[float, float]]
+    duration: float
+    pixel_values: object | None   # torch.Tensor (n_unique_frames, 3, H, W)
+    frame_index: np.ndarray | None  # (B, 5) rows into pixel_values
+    mel: object | None            # torch.Tensor (B, 80, 3000)
 
 
 class TinyTribeLoadError(RuntimeError):
@@ -249,67 +265,83 @@ class TinyTribeRuntime:
         enc = WhisperModel.from_pretrained("openai/whisper-tiny").encoder.eval()
         return proc, vit, fe, enc
 
-    # --- features ------------------------------------------------------------
-    def video_features(self, frames: np.ndarray) -> "np.ndarray":
-        proc, vit, _, _ = self.backbones
-        out = []
-        with self.torch.no_grad():
-            for i in range(0, len(frames), 16):
-                px = proc(images=list(frames[i:i + 16]), return_tensors="pt")["pixel_values"]
-                out.append(vit(pixel_values=px).pooler_output)
-        return self.torch.cat(out).numpy()
-
-    def audio_features(self, clips: list[np.ndarray]) -> "np.ndarray":
-        _, _, fe, enc = self.backbones
-        F = self.torch.nn.functional
-        feats = []
-        with self.torch.no_grad():
-            for i in range(0, len(clips), 6):
-                mel = fe(clips[i:i + 6], sampling_rate=SR, return_tensors="pt")["input_features"]
-                hidden = enc(mel).last_hidden_state  # (b, 1500, 384)
-                feats.append(F.interpolate(hidden.transpose(1, 2), size=TARGET_T, mode="linear",
-                                           align_corners=False).transpose(1, 2))
-        return self.torch.cat(feats).numpy()
-
-    # --- inference -----------------------------------------------------------
-    def predict(self, video_path: str | None, audio: np.ndarray | None, duration: float) -> tuple[np.ndarray, np.ndarray]:
-        """Return (times_s, activations (T, n_vertices)) on a 1 s grid."""
+    # --- CPU preparation (outside any GPU reservation) --------------------------
+    def prepare(self, video_path: str | None, audio: np.ndarray | None, duration: float) -> PreparedClip:
+        """Decode frames/audio and run the (numpy) processors. Pure CPU work."""
+        proc, _, fe, _ = self.backbones
         torch = self.torch
         windows = clip_windows(duration)
-        B = len(windows)
-
+        pixel_values = frame_index = mel = None
         if video_path:
             frames, fps = sample_frames(video_path, duration)
-            vid_idx = [[min(len(frames) - 1, int(round((s + k * (e - s) / TARGET_T) * fps)))
-                        for k in range(TARGET_T)] for s, e in windows]
-            vf = self.video_features(frames)[np.array(vid_idx)]          # (B, 5, 640)
-        else:
-            vf = np.zeros((B, TARGET_T, 640), np.float32)
-
+            if len(frames):
+                frame_index = np.array([[min(len(frames) - 1, int(round((s + k * (e - s) / TARGET_T) * fps)))
+                                         for k in range(TARGET_T)] for s, e in windows])
+                used = np.unique(frame_index)
+                pixel_values = torch.cat([proc(images=list(frames[used[i:i + 32]]), return_tensors="pt")
+                                          ["pixel_values"] for i in range(0, len(used), 32)])
+                frame_index = np.searchsorted(used, frame_index)  # -> rows of pixel_values
         if audio is not None and audio.size:
             clips = [audio[int(s * SR):int(e * SR)].astype(np.float32) for s, e in windows]
-            af = self.audio_features(clips)                              # (B, 5, 384)
-        else:
-            af = np.zeros((B, TARGET_T, 384), np.float32)
+            mel = fe(clips, sampling_rate=SR, return_tensors="pt")["input_features"]  # (B, 80, 3000)
+        return PreparedClip(windows, duration, pixel_values, frame_index, mel)
 
-        half = lambda x: torch.from_numpy(np.ascontiguousarray(x)).half().float()  # noqa: E731
-        with torch.no_grad():
-            pred = self.model(half(np.zeros((B, TARGET_T, TEXT_DIM), np.float32)), half(af), half(vf),
-                              torch.zeros(B, dtype=torch.long))["prediction"]  # (B, n_v, 5)
-        pred = pred.transpose(1, 2).numpy()                               # (B, 5, n_v)
+    # --- network forward passes (the only part that needs the GPU) ------------
+    def infer(self, clips: list[PreparedClip], device: str = "cpu") -> list[tuple[np.ndarray, np.ndarray]]:
+        torch = self.torch
+        F = torch.nn.functional
+        _, vit, _, enc = self.backbones
+        nets = (self.model, vit, enc)
+        try:
+            for m in nets:
+                m.to(device)
+            results = []
+            with torch.no_grad():
+                for c in clips:
+                    B = len(c.windows)
+                    if c.pixel_values is not None:
+                        pooled = torch.cat([vit(pixel_values=c.pixel_values[i:i + 64].to(device)).pooler_output
+                                            for i in range(0, len(c.pixel_values), 64)])
+                        vf = pooled[torch.as_tensor(c.frame_index, device=device)]          # (B, 5, 640)
+                    else:
+                        vf = torch.zeros(B, TARGET_T, 640, device=device)
+                    if c.mel is not None:
+                        hidden = torch.cat([enc(c.mel[i:i + 16].to(device)).last_hidden_state
+                                            for i in range(0, B, 16)])                       # (B, 1500, 384)
+                        af = F.interpolate(hidden.transpose(1, 2), size=TARGET_T, mode="linear",
+                                           align_corners=False).transpose(1, 2)              # (B, 5, 384)
+                    else:
+                        af = torch.zeros(B, TARGET_T, 384, device=device)
+                    tf = torch.zeros(B, TARGET_T, TEXT_DIM, device=device)
+                    # Training stored features as float16: round-trip to match.
+                    pred = self.model(tf.half().float(), af.half().float(), vf.half().float(),
+                                      torch.zeros(B, dtype=torch.long, device=device))["prediction"]
+                    results.append(stitch(c, pred.transpose(1, 2).float().cpu().numpy()))
+            return results
+        finally:
+            if device != "cpu":
+                for m in nets:
+                    m.to("cpu")
 
-        # Stitch windows: average where the right-aligned last window overlaps.
-        step_t = np.array([[s + (k + 0.5) * (e - s) / TARGET_T for k in range(TARGET_T)] for s, e in windows])
-        grid = np.arange(0.0, max(duration, 1.0), 1.0) + 0.5
-        acc = np.zeros((grid.size, pred.shape[2]))
-        cnt = np.zeros(grid.size)
-        for b in range(B):
-            for k in range(TARGET_T):
-                g = min(grid.size - 1, int(step_t[b, k]))
-                acc[g] += pred[b, k]
-                cnt[g] += 1
-        filled = cnt > 0
-        acts = np.empty_like(acc)
-        for j in range(acc.shape[1]):  # interpolate any empty seconds (short clips)
-            acts[:, j] = np.interp(grid, grid[filled], acc[filled, j] / cnt[filled])
-        return grid - 0.5, acts.astype(np.float32)
+    def predict(self, video_path: str | None, audio: np.ndarray | None, duration: float) -> tuple[np.ndarray, np.ndarray]:
+        """CPU convenience: prepare + infer one clip."""
+        return self.infer([self.prepare(video_path, audio, duration)], "cpu")[0]
+
+
+def stitch(c: PreparedClip, pred: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(B, 5, n_v) window predictions -> (times, (T, n_v)) on a 1 s grid.
+    Seconds covered by both the last (right-aligned) window and its neighbour are averaged."""
+    step_t = np.array([[s + (k + 0.5) * (e - s) / TARGET_T for k in range(TARGET_T)] for s, e in c.windows])
+    grid = np.arange(0.0, max(c.duration, 1.0), 1.0) + 0.5
+    acc = np.zeros((grid.size, pred.shape[2]))
+    cnt = np.zeros(grid.size)
+    for b in range(pred.shape[0]):
+        for k in range(TARGET_T):
+            g = min(grid.size - 1, int(step_t[b, k]))
+            acc[g] += pred[b, k]
+            cnt[g] += 1
+    filled = cnt > 0
+    acts = np.empty_like(acc)
+    for j in range(acc.shape[1]):  # interpolate any empty seconds (very short clips)
+        acts[:, j] = np.interp(grid, grid[filled], acc[filled, j] / cnt[filled])
+    return grid - 0.5, acts.astype(np.float32)

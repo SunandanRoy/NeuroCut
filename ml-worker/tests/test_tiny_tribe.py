@@ -107,7 +107,8 @@ def test_pipeline_falls_back_when_neural_engine_fails(monkeypatch):
     monkeypatch.setattr(ttr, "TinyTribeRuntime", Boom)
     media = MediaInput("A", 20.0, label="x")
     res = pipeline.run_with_fallback(
-        lambda encoder, **_: pipeline.analyze([media], encoder, "single"), TinyTribeEncoder())
+        lambda encoder, encode_fn=None, **_: pipeline.analyze([media], encoder, "single", encode_fn),
+        TinyTribeEncoder())
     assert res["engine"]["degraded"] is True
     assert res["engine"]["requested"] == "tiny-tribe"
     assert res["engine"]["name"] == MockEncoder.name  # fallback (mock under MOCK_INFERENCE)
@@ -121,3 +122,54 @@ def test_user_errors_are_not_masked_by_fallback():
 
     with pytest.raises(MediaError):
         pipeline.run_with_fallback(bad, TinyTribeEncoder())
+
+
+# ----------------------------------------------------------------- ZeroGPU quota
+def test_no_gpu_request_when_model_failed_to_load(monkeypatch):
+    class Boom:
+        def __init__(self):
+            raise RuntimeError("weights unavailable")
+
+    monkeypatch.setattr(ttr, "TinyTribeRuntime", Boom)
+    enc = TinyTribeEncoder()
+    gpu_calls = []
+
+    def encode_fn(medias):  # mirrors app._encode: CPU prepare, then the GPU call
+        prepared = enc.prepare_batch(medias)
+        gpu_calls.append(1)
+        return enc.infer_batch(prepared, "cuda")
+
+    media = MediaInput("A", 20.0, label="x")
+    res = pipeline.run_with_fallback(
+        lambda encoder, encode_fn=None, **_: pipeline.analyze([media], encoder, "single", encode_fn),
+        enc, encode_fn=encode_fn)
+    assert gpu_calls == []  # quota never touched
+    assert res["engine"]["degraded"] is True
+
+
+def test_quota_error_falls_back_without_retrying_gpu():
+    calls = []
+
+    def encode_fn(medias):
+        calls.append(len(medias))
+        raise RuntimeError("ZeroGPU quota exceeded: you have exceeded your GPU quota")
+
+    media = MediaInput("A", 20.0, label="x")
+    res = pipeline.run_with_fallback(
+        lambda encoder, encode_fn=None, **_: pipeline.analyze([media], encoder, "single", encode_fn),
+        TinyTribeEncoder(), encode_fn=encode_fn)
+    assert calls == [1]  # one GPU attempt, fallback ran on CPU
+    assert res["engine"]["note"] == pipeline.QUOTA_NOTE
+
+
+def test_app_declares_exactly_one_30s_gpu_function():
+    import pathlib
+    import re
+
+    import config
+
+    src = (pathlib.Path(__file__).parents[1] / "app.py").read_text()
+    assert len(re.findall(r"^@GPU\(", src, flags=re.M)) == 1
+    assert "@GPU(duration=config.GPU_DURATION_S)" in src
+    assert config.GPU_DURATION_S == 30
+    assert "xlarge" not in src.replace("never xlarge", "")

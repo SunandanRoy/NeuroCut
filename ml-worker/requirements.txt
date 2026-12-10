@@ -1,7 +1,7 @@
 # Gradio itself is provided by the Space (sdk_version in README.md).
-# Free cpu-basic hardware: CPU-only torch wheels (no CUDA download).
---extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.15.0
+# ZeroGPU: CUDA torch from PyPI; 2.11.0 is on the ZeroGPU supported list.
+spaces==0.53.0
+torch==2.11.0
 transformers==5.27.0
 scipy==1.16.3
 huggingface_hub>=0.30

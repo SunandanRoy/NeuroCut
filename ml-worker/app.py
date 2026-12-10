@@ -1,18 +1,32 @@
-"""NeuroCut ML worker — Gradio UI + API on Hugging Face Spaces (free cpu-basic).
+"""NeuroCut ML worker — Gradio UI + API on Hugging Face Spaces (ZeroGPU).
 
 API endpoints (called from the browser with @gradio/client):
   /analyze_single      (video)                             -> result JSON
   /analyze_tournament  (video_a, video_b, video_c, labels) -> result JSON
   /simulate_script     (script, voice)                     -> (result JSON, previs MP4)
-  /engine_info         ()                                  -> engine status
+  /engine_info         ()                                  -> engine status (no GPU)
 
-Runs entirely on CPU (2 vCPU / 16 GB): no @spaces.GPU, no ZeroGPU quota.
-The neural engine (Tiny-TRIBE) warms up in a background thread at start-up.
-If its weights or backbones fail to load, or inference raises, the request is
-scored with the deterministic `heuristic` engine and marked
-`engine.degraded = true` with the reason in `engine.note`.
+ZeroGPU quota rules (quota is charged for the *declared* duration, and failed
+runs still cost):
+  * Exactly one @spaces.GPU function, `_gpu_infer`, with duration=30.
+  * Weights load on CPU in a background thread at start-up - never inside the
+    GPU window, never on page load.
+  * All CPU work (ffmpeg, whisper transcription, frame/mel preprocessing,
+    edge-tts) runs in `prepare_batch()` BEFORE the GPU is requested. If the
+    model failed to load, we never ask for a GPU at all.
+  * A whole tournament (2-3 cuts) is ONE GPU call.
+  * Any failure (load error, quota exhausted, timeout) -> deterministic
+    `heuristic` CPU engine, `engine.degraded = true`.
 """
 from __future__ import annotations
+
+try:  # must be imported before torch initialises CUDA
+    import spaces
+
+    GPU = spaces.GPU
+except ImportError:  # local / CI: no-op decorator
+    def GPU(*_args, **_kwargs):
+        return lambda fn: fn
 
 import logging
 import threading
@@ -43,8 +57,26 @@ def _warm_up() -> None:
                     ENCODER.name, config.FALLBACK_ENCODER, exc)
 
 
+@GPU(duration=config.GPU_DURATION_S)  # 30 s: quota is charged for the declared duration
+def _gpu_infer(prepared: list):
+    """The ONLY GPU function: network forward passes on pre-processed inputs."""
+    import torch
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    return ENCODER.infer_batch(prepared, device)
+
+
+def _encode(medias):
+    # CPU first: raises (and falls back) before any GPU reservation if the
+    # model is not loaded or the media can't be prepared.
+    prepared = ENCODER.prepare_batch(medias)
+    if not ENCODER.requires_gpu:
+        return ENCODER.infer_batch(prepared, "cpu")
+    return _gpu_infer(prepared)
+
+
 def _run(fn, **kwargs):
-    return pipeline.run_with_fallback(fn, ENCODER, **kwargs)
+    return pipeline.run_with_fallback(fn, ENCODER, encode_fn=_encode, **kwargs)
 
 
 def _fail(exc: Exception):
@@ -81,7 +113,7 @@ def simulate_script(script: str, voice: str = config.DEFAULT_TTS_VOICE):
 
 def engine_info() -> dict:
     """Cheap status endpoint the web app can poll (no inference)."""
-    return {**ENCODER.describe(), "fallback": config.FALLBACK_ENCODER,
+    return {**ENCODER.describe(), "fallback": config.FALLBACK_ENCODER, "gpu_duration_s": config.GPU_DURATION_S,
             "max_duration_s": config.MAX_DURATION_S, "max_script_words": config.MAX_SCRIPT_WORDS}
 
 
@@ -91,7 +123,7 @@ VIDEO_TYPES = [".mp4", ".mov", ".webm", ".mkv", ".m4v"]
 with gr.Blocks(title="NeuroCut ML Worker") as demo:
     gr.Markdown(
         "# NeuroCut ML worker\n"
-        f"Engine: **{ENCODER.name}** (CPU, falls back to {config.FALLBACK_ENCODER}) · max {int(config.MAX_DURATION_S)} s per clip. "
+        f"Engine: **{ENCODER.name}** (ZeroGPU, falls back to {config.FALLBACK_ENCODER}) · max {int(config.MAX_DURATION_S)} s per clip. "
         "This Space is the inference backend; use the NeuroCut web app for the full experience."
     )
     with gr.Tab("Single video"):

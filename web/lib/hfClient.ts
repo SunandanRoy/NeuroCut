@@ -85,7 +85,7 @@ async function run(endpoint: string, payload: Record<string, unknown>, onStatus?
       const s = ev as { stage?: string; position?: number; message?: string };
       if (s.stage === "error") throw new Error(s.message || "Analysis failed.");
       if (s.position != null && s.position > 0) onStatus?.(`In queue (position ${s.position})…`);
-      else if (s.stage === "pending") onStatus?.("Analysing on CPU (compress → transcribe → encode), ~30–90 s…");
+      else if (s.stage === "pending") onStatus?.("Analysing (compress → transcribe → encode)…");
     } else if (ev.type === "data") {
       return (ev as { data: unknown[] }).data;
     }

@@ -10,8 +10,8 @@ heuristic  CPU proxy built from measurable stimulus features (cuts, motion,
            loudness, speech rate...). NOT a neural model. Deterministic fallback
            whenever the neural engine is unavailable.
 tiny-tribe Tiny-TRIBE v3 distilled from TRIBE v2 (OnePunchMonk101010/tribev2-distilled).
-           DEFAULT. Runs on the free HF cpu-basic tier; falls back to
-           `heuristic` if weights/backbones fail to load.
+           DEFAULT. Forward passes on ZeroGPU (CPU elsewhere); falls back to
+           `heuristic` if weights/backbones fail to load or the GPU call fails.
 tribe-v2   Meta TRIBE v2 (facebook/tribev2, CC-BY-NC-4.0 -> non-commercial only).
            Too heavy for CPU; needs a GPU backend.
 mirage     EPFL MIRAGE (epfl-neuroai/mirage). Needs the frozen 30B Qwen3-Omni
@@ -99,6 +99,16 @@ class BaseEncoder(ABC):
     def encode_batch(self, medias: list[MediaInput]) -> list[EncoderOutput]:
         """One call for the whole tournament (models load once, shared baseline)."""
         return [self.encode(m) for m in medias]
+
+    # Two-phase API used by app.py for ZeroGPU: everything that can run on CPU
+    # happens in prepare_batch() BEFORE a GPU is reserved; infer_batch() holds
+    # only the network forward passes. A failure in prepare_batch() therefore
+    # never costs GPU quota.
+    def prepare_batch(self, medias: list[MediaInput]) -> list:
+        return medias
+
+    def infer_batch(self, prepared: list, device: str = "cpu") -> list[EncoderOutput]:
+        return self.encode_batch(prepared)
 
     def describe(self) -> dict:
         return {
@@ -221,12 +231,13 @@ class TribeV2Encoder(BaseEncoder):
 
 
 class TinyTribeEncoder(BaseEncoder):
-    """Tiny-TRIBE v3 (OnePunchMonk101010/tribev2-distilled) on CPU.
+    """Tiny-TRIBE v3 (OnePunchMonk101010/tribev2-distilled).
 
     Distilled from TRIBE v2: Whisper-tiny + MobileViT-S features -> ~14M-param
-    MoE transformer. Runs on HF free cpu-basic (2 vCPU / 16 GB) with
-    torch.set_num_threads(2). Loads lazily; a failed load is remembered and
-    retried after NEUROCUT_RETRY_LOAD_S, and callers fall back to `heuristic`.
+    MoE transformer. Weights load on CPU (background warm-up); the forward
+    passes run on the ZeroGPU device inside app.py's @spaces.GPU function, or
+    on CPU anywhere else. A failed load is remembered and retried after
+    NEUROCUT_RETRY_LOAD_S; callers fall back to `heuristic`.
     """
 
     name = "tiny-tribe"
@@ -235,7 +246,7 @@ class TinyTribeEncoder(BaseEncoder):
     # TRIBE-family outputs already include the hemodynamic response; the
     # teacher was run on isolated 5 s clips, so no extra shift by default.
     hemodynamic_lag_s = float(os.getenv("NEUROCUT_TINY_TRIBE_LAG_S", "0"))
-    requires_gpu = False
+    requires_gpu = True  # uses the GPU when one is attached; CPU otherwise
     is_neural = True
     licence = "unknown (repo has no LICENSE file) - non-commercial use until clarified"
 
@@ -271,13 +282,24 @@ class TinyTribeEncoder(BaseEncoder):
                 self._failed_at = time.time()
                 raise TinyTribeLoadError(self._error) from exc
 
-    def encode(self, media: MediaInput) -> EncoderOutput:
+    def prepare_batch(self, medias: list[MediaInput]) -> list:
+        """CPU only: load (or fail) and preprocess every video before any GPU is reserved."""
         from media.features import read_wav_mono
 
         rt = self.load()
-        audio = read_wav_mono(media.audio_path)[0] if media.audio_path else None
-        _times, acts = rt.predict(media.video_path, audio, media.duration_s)
-        return EncoderOutput(acts, self.tr, _vertex_space(acts.shape[1]), self.hemodynamic_lag_s)
+        return [rt.prepare(m.video_path, read_wav_mono(m.audio_path)[0] if m.audio_path else None, m.duration_s)
+                for m in medias]
+
+    def infer_batch(self, prepared: list, device: str = "cpu") -> list[EncoderOutput]:
+        rt = self.load()
+        return [EncoderOutput(acts, self.tr, _vertex_space(acts.shape[1]), self.hemodynamic_lag_s)
+                for _times, acts in rt.infer(prepared, device)]
+
+    def encode_batch(self, medias: list[MediaInput]) -> list[EncoderOutput]:
+        return self.infer_batch(self.prepare_batch(medias), "cpu")
+
+    def encode(self, media: MediaInput) -> EncoderOutput:
+        return self.encode_batch([media])[0]
 
     def encode_segment(self, media, start, end):  # pragma: no cover - encode() windows itself
         raise NotImplementedError

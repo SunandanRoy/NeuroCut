@@ -1,5 +1,5 @@
 # NeuroCut — Master Product Requirements & Execution Document (`PRD.md`)
-**Version:** 1.2 (v1.0 + build-time revisions, see §0)
+**Version:** 1.3 (v1.0 + build-time revisions, see §0)
 **Target Builder:** Claude Code on the Web (`claude.ai/code` — Claude Pro, CPU-only cloud VM via GitHub PRs)
 **Operating Cost Target:** $0.00/month across build, hosting, GPU inference, and LLM co-pilot services
 
@@ -21,7 +21,7 @@ Changes made while building v1.0. Each one fixes a factual problem or removes a 
 | R8 | LLM with Groq fallback | Gemini → Groq (on 429/5xx) → **deterministic rule-based cards**. | The Fixer works with zero API keys and when both free tiers are rate limited. |
 | R9 | `yt-dlp` retention | yt-dlp returns only the public **"Most replayed" heatmap**. True retention comes from the creator's **YouTube Studio CSV export**. The script supports both. | yt-dlp cannot access audience-retention curves. |
 | R10 | Gradio video components | API inputs are `gr.File` (filepath). | Simpler, stable payloads for `@gradio/client` `handle_file()`. |
-| R11 | ZeroGPU + `@spaces.GPU(duration=45)` | **No GPU at all.** The Space runs on free `cpu-basic` (2 vCPU / 16 GB) with `torch.set_num_threads(2)`. No daily quota. | Owner decision (v1.2): removes the 3–5 runs/day ceiling. |
+| R11 | `@spaces.GPU(duration=45)` | **`@spaces.GPU(duration=30)`** on one function (`_gpu_infer`) holding only network forward passes. All CPU work runs first; no GPU is requested if the model isn't loaded. (v1.2 briefly removed the GPU; v1.3 restored it.) | ZeroGPU charges quota for the *declared* duration, failed runs included: 30 s doubles the runs per daily budget vs the 60 s default. |
 | R12 | `tiny-tribe` stub | **`tiny-tribe` implemented as the default engine**: `OnePunchMonk101010/tribev2-distilled` (code: `OnePunchMonk/tiny-tribe` `v3_model.py`), Whisper-tiny + MobileViT-S features, 5 s clips → 5 steps, zero text features. Any load or inference failure → `heuristic`. | Owner supplied the repo. |
 | R13 | Hard parcel → network labels | Tiny-TRIBE's 400 outputs are means of 51 *consecutive* fsaverage5 vertices (training placeholder, not an atlas). Mapped to Yeo-7 by **soft membership**: share of each chunk's vertices per network. | Faithful to how the model was trained. |
 | R14 | `torch.load` | Checkpoints load through a **restricted unpickler** (tensors + whitelisted types; everything else becomes an inert stub). | Third-party Lightning checkpoints are pickles; never execute foreign code. |
@@ -51,7 +51,7 @@ Changes made while building v1.0. Each one fixes a factual problem or removes a 
 
 | Engine | Status | Hardware | Licence | Use |
 |---|---|---|---|---|
-| `tiny-tribe` | ✅ implemented (**default**), verify on first Space boot | CPU (cpu-basic) | none published → treat as non-commercial | Production free tier |
+| `tiny-tribe` | ✅ implemented (**default**), verify on first Space boot | ZeroGPU (CPU elsewhere) | none published → treat as non-commercial | Production free tier |
 | `heuristic` | ✅ implemented | CPU | in-house | Automatic fallback, demo data |
 | `mock` | ✅ implemented | none | — | Tests / CI / sandbox (`MOCK_INFERENCE=true`) |
 | `tribe-v2` | adapter written, unverified | GPU (too heavy for CPU) | CC-BY-NC-4.0 | Future GPU backend |
@@ -66,7 +66,7 @@ Changes made while building v1.0. Each one fixes a factual problem or removes a 
 | Layer | Provider & free limit | Rules enforced |
 |---|---|---|
 | Code & PR builder | Claude Code on the Web | Never download multi-GB weights or run GPU inference in the sandbox. `MOCK_INFERENCE=true` for pytest. One folder per session. |
-| ML worker (`/ml-worker`) | HF Spaces free `cpu-basic` (2 vCPU / 16 GB) | No GPU. Model loads in a background thread at start-up, never at import. `torch.set_num_threads(2)`. Queue concurrency 1. A whole tournament = one batched encode. Any engine failure → `heuristic` with `degraded=true`. |
+| ML worker (`/ml-worker`) | HF Spaces ZeroGPU (quota charged per declared duration, failures included) | One `@spaces.GPU(duration=30)` function with forward passes only. Weights load on CPU at start-up (background thread). ffmpeg/whisper/processors/edge-tts run before the GPU call. Tournament = one GPU call. Load error / quota / timeout → `heuristic` CPU engine with `degraded=true`. |
 | Web + API (`/web`) | Vercel Hobby | Videos never touch Vercel: browser → HF Space via `@gradio/client`. `/api/diagnose` rejects bodies > 50 KB. |
 | LLM co-pilot | Gemini free tier → Groq free tier → rules | Only flagged events + 3-line context (~500 tokens). |
 | Validation | Kaggle T4 | `validation/youtube_retention_eval.py`, run manually. |
@@ -83,14 +83,14 @@ neurocut/
 ├── .github/workflows/
 │   ├── ci.yml                       # pytest (mock) + web typecheck/test/build on every PR
 │   └── sync-hf-space.yml            # test, then upload /ml-worker to the HF Space on push to main
-├── ml-worker/                       # HF Space (Gradio, free cpu-basic)
+├── ml-worker/                       # HF Space (Gradio + ZeroGPU)
 │   ├── README.md                    # HF Space front-matter (sdk, python version)
 │   ├── app.py                       # Gradio UI + API: analyze_single, analyze_tournament, simulate_script, engine_info
 │   ├── pipeline.py                  # Orchestration (no Gradio import) — shared by app, tests, scripts
 │   ├── config.py                    # All env knobs
 │   ├── requirements.txt / packages.txt (ffmpeg)
 │   ├── models/encoder_adapter.py    # TinyTribe (default) | Heuristic | Mock | TribeV2 | Mirage
-│   ├── models/tiny_tribe_runtime.py # Tiny-TRIBE CPU runtime: safe ckpt load, Whisper/MobileViT features
+│   ├── models/tiny_tribe_runtime.py # Tiny-TRIBE: safe ckpt load, CPU prepare() / GPU infer()
 │   ├── models/atlas_mapper.py       # Yeo-7 aggregation, lag, resampling, 5 metrics, anomalies, ranking
 │   ├── media/preprocessor.py        # ffmpeg 480p/15fps/16k mono/≤90 s
 │   ├── media/transcriber.py         # faster-whisper tiny, CPU int8, word timestamps
@@ -143,7 +143,7 @@ Severity: |value − reference| ≥ 30 high, ≥ 18 medium, else low. Max 6 even
 See `CLAUDE.md` (kept under 150 lines).
 
 ## 10. Roadmap
-1. Deploy Space (cpu-basic) + Vercel; confirm Tiny-TRIBE loads and measure CPU latency per 90 s clip.
+1. Deploy Space (ZeroGPU) + Vercel; confirm Tiny-TRIBE loads and measure real GPU time per call (keep it well under 30 s).
 2. Ask the Tiny-TRIBE author for a licence and the released run's config (clip length, n_vertices).
 3. Run Kaggle validation on ≥20 owned videos with Studio retention CSVs; recalibrate §6 weights and §7 thresholds against the results.
 4. Licence review → paid-GPU `mirage` (or another commercially licensed encoder) before monetisation.

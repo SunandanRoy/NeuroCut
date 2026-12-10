@@ -1,6 +1,7 @@
 """Orchestration shared by app.py, tests and scripts. No Gradio imports here.
 
-`encode_fn` lets callers (tests) intercept the single batched encode call.
+`encode_fn` replaces the single batched encode call; app.py passes one that
+prepares on CPU and runs the forward passes inside @spaces.GPU.
 """
 from __future__ import annotations
 
@@ -97,17 +98,25 @@ def analyze_script(script: str, voice: str | None = None, encoder: BaseEncoder |
 
 
 FALLBACK_NOTE = "Neural model unavailable right now - scored with the feature-based CPU engine instead."
+QUOTA_NOTE = "GPU quota reached for now - scored with the feature-based CPU engine instead."
+
+
+def is_quota_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "quota" in msg or "zerogpu" in msg or "gpu task aborted" in msg
 
 
 def run_with_fallback(fn: Callable, encoder: BaseEncoder, fallback: str = config.FALLBACK_ENCODER,
-                      **kwargs):
-    """Run `fn` on `encoder`; on any engine failure rerun on the fallback engine.
+                      encode_fn: EncodeFn | None = None, **kwargs):
+    """Run `fn` on `encoder` (optionally through `encode_fn`, e.g. a @spaces.GPU
+    wrapper); on any engine failure rerun on the fallback engine *without*
+    encode_fn, so the fallback never touches the GPU.
 
     User errors (bad media / script) are re-raised untouched. The fallback
     result carries engine.degraded = true and an explanatory note.
     """
     try:
-        return fn(encoder=encoder, **kwargs)
+        return fn(encoder=encoder, encode_fn=encode_fn, **kwargs)
     except (MediaError, ScriptError):
         raise
     except Exception as exc:  # noqa: BLE001
@@ -119,6 +128,6 @@ def run_with_fallback(fn: Callable, encoder: BaseEncoder, fallback: str = config
         result = fn(encoder=get_encoder(fallback), **kwargs)
         payload = result[0] if isinstance(result, tuple) else result
         payload["engine"]["degraded"] = True
-        payload["engine"]["note"] = FALLBACK_NOTE
+        payload["engine"]["note"] = QUOTA_NOTE if is_quota_error(exc) else FALLBACK_NOTE
         payload["engine"]["requested"] = encoder.name
         return result
