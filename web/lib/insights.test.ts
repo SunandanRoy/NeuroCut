@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import raw from "./sampleData.json" with { type: "json" };
-import { badges, composite, grade, keyMoments, persona, whatIf } from "./insights.ts";
+import { composite, editStats, findings, keyMoments, objectRuns, rating, whatIf } from "./insights.ts";
 import { systemLevels } from "./brain.ts";
-import type { AnalysisResult } from "./types.ts";
+import type { AnalysisResult, Variant } from "./types.ts";
 
 const data = raw as unknown as Record<string, AnalysisResult>;
 const all = Object.values(data).flatMap((r) => r.variants);
@@ -20,15 +20,34 @@ test("fixing flagged moments never lowers the score", () => {
   }
 });
 
-test("grade, persona, badges and moments are well-formed", () => {
-  assert.equal(grade(70).letter, "S");
-  assert.equal(grade(10).letter, "D");
+test("rating, stats, findings and moments are well-formed", () => {
+  assert.equal(rating(60).label, "Strong");
+  assert.equal(rating(10).label, "Weak");
   for (const v of all) {
-    assert.ok(persona(v).name.length > 0);
-    assert.equal(badges(v).length, 6);
+    const st = editStats(v);
+    assert.ok(st.shots >= 1 && st.avgShotS > 0);
+    const f = findings(v);
+    assert.ok(f.length >= 1 && f.length <= 6);
     const [peak, dip] = keyMoments(v);
     assert.ok(peak.value >= dip.value);
   }
+});
+
+test("object runs merge consecutive identical labels", () => {
+  const v = {
+    ...all[0],
+    duration_s: 4,
+    objects: [
+      { t: 0, labels: [{ name: "dog", p: 0.8 }] },
+      { t: 1, labels: [{ name: "dog", p: 0.6 }] },
+      { t: 2, labels: [{ name: "cat", p: 0.9 }] },
+      { t: 3, labels: [] },
+    ],
+  } as Variant;
+  const runs = objectRuns(v);
+  assert.equal(runs.length, 2);
+  assert.deepEqual([runs[0].name, runs[0].start, runs[0].end], ["dog", 0, 2]);
+  assert.ok(Math.abs(runs[0].p - 0.7) < 1e-9);
 });
 
 test("system levels stay in 0-100", () => {

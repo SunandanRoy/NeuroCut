@@ -173,3 +173,15 @@ def test_app_declares_exactly_one_30s_gpu_function():
     assert "@GPU(duration=config.GPU_DURATION_S)" in src
     assert config.GPU_DURATION_S == 30
     assert "xlarge" not in src.replace("never xlarge", "")
+
+
+# ------------------------------------------------------------ object labels
+def test_top_labels_and_clean_names():
+    import numpy as np
+
+    id2label = {0: "tabby, tabby cat", 1: "golden retriever", 2: "laptop, laptop computer"}
+    probs = np.array([[0.7, 0.25, 0.05], [0.1, 0.1, 0.8]])
+    out = ttr.top_labels(probs, np.array([0.0, 1.0]), id2label)
+    assert out[0]["t"] == 0.0
+    assert [l["name"] for l in out[0]["labels"]] == ["tabby cat", "golden retriever"]  # 0.05 < min_p
+    assert out[1]["labels"][0] == {"name": "laptop computer", "p": 0.8}

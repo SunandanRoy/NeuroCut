@@ -193,3 +193,11 @@ export function narrate(values: Record<MetricKey, number>): { icon: string; text
   if (dev < 8) return { icon: "〰️", text: "Steady state: nothing unusual is happening for the viewer.", metric: best };
   return { icon: s.icon, text: v >= 50 ? s.high : s.low, metric: best };
 }
+
+export const METRIC_LABELS_SHORT: Record<MetricKey, string> = {
+  attention: "attention",
+  comprehension: "comprehension",
+  cognitive_load: "cognitive load",
+  emotional_salience: "emotional salience",
+  av_sync: "picture/sound sync",
+};

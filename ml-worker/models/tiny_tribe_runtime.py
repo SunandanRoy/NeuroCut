@@ -62,6 +62,7 @@ class PreparedClip:
     pixel_values: object | None   # torch.Tensor (n_unique_frames, 3, H, W)
     frame_index: np.ndarray | None  # (B, 5) rows into pixel_values
     mel: object | None            # torch.Tensor (B, 80, 3000)
+    frame_times: np.ndarray | None = None  # (n_unique_frames,) seconds of each pixel_values row
 
 
 class TinyTribeLoadError(RuntimeError):
@@ -256,11 +257,14 @@ class TinyTribeRuntime:
 
     @staticmethod
     def _load_backbones():
-        from transformers import (MobileViTImageProcessor, MobileViTModel, WhisperFeatureExtractor,
-                                  WhisperModel)
+        from transformers import (MobileViTForImageClassification, MobileViTImageProcessor,
+                                  WhisperFeatureExtractor, WhisperModel)
 
         proc = MobileViTImageProcessor.from_pretrained("apple/mobilevit-small")
-        vit = MobileViTModel.from_pretrained("apple/mobilevit-small").eval()
+        # Same checkpoint as before: the classifier head is included in it, so
+        # object labels cost no extra download. Features still come from the
+        # base model's pooler_output, exactly as in training.
+        vit = MobileViTForImageClassification.from_pretrained("apple/mobilevit-small").eval()
         fe = WhisperFeatureExtractor.from_pretrained("openai/whisper-tiny")
         enc = WhisperModel.from_pretrained("openai/whisper-tiny").encoder.eval()
         return proc, vit, fe, enc
@@ -271,7 +275,7 @@ class TinyTribeRuntime:
         proc, _, fe, _ = self.backbones
         torch = self.torch
         windows = clip_windows(duration)
-        pixel_values = frame_index = mel = None
+        pixel_values = frame_index = mel = frame_times = None
         if video_path:
             frames, fps = sample_frames(video_path, duration)
             if len(frames):
@@ -281,16 +285,23 @@ class TinyTribeRuntime:
                 pixel_values = torch.cat([proc(images=list(frames[used[i:i + 32]]), return_tensors="pt")
                                           ["pixel_values"] for i in range(0, len(used), 32)])
                 frame_index = np.searchsorted(used, frame_index)  # -> rows of pixel_values
+                frame_times = used.astype(np.float64) / fps
         if audio is not None and audio.size:
             clips = [audio[int(s * SR):int(e * SR)].astype(np.float32) for s, e in windows]
             mel = fe(clips, sampling_rate=SR, return_tensors="pt")["input_features"]  # (B, 80, 3000)
-        return PreparedClip(windows, duration, pixel_values, frame_index, mel)
+        return PreparedClip(windows, duration, pixel_values, frame_index, mel, frame_times)
 
     # --- network forward passes (the only part that needs the GPU) ------------
-    def infer(self, clips: list[PreparedClip], device: str = "cpu") -> list[tuple[np.ndarray, np.ndarray]]:
+    def infer(self, clips: list[PreparedClip], device: str = "cpu") -> list[tuple[np.ndarray, np.ndarray, list]]:
+        """Returns (times, activations, objects) per clip. `objects` holds the
+        image classifier's top labels for each sampled frame (empty if the
+        backbone has no classifier head)."""
         torch = self.torch
         F = torch.nn.functional
         _, vit, _, enc = self.backbones
+        base = getattr(vit, "mobilevit", vit)
+        head = getattr(vit, "classifier", None)
+        id2label = getattr(getattr(vit, "config", None), "id2label", None) or {}
         nets = (self.model, vit, enc)
         try:
             for m in nets:
@@ -299,10 +310,13 @@ class TinyTribeRuntime:
             with torch.no_grad():
                 for c in clips:
                     B = len(c.windows)
+                    objects: list = []
                     if c.pixel_values is not None:
-                        pooled = torch.cat([vit(pixel_values=c.pixel_values[i:i + 64].to(device)).pooler_output
+                        pooled = torch.cat([base(pixel_values=c.pixel_values[i:i + 64].to(device)).pooler_output
                                             for i in range(0, len(c.pixel_values), 64)])
                         vf = pooled[torch.as_tensor(c.frame_index, device=device)]          # (B, 5, 640)
+                        if head is not None and c.frame_times is not None:
+                            objects = top_labels(head(pooled).float().softmax(-1).cpu().numpy(), c.frame_times, id2label)
                     else:
                         vf = torch.zeros(B, TARGET_T, 640, device=device)
                     if c.mel is not None:
@@ -316,7 +330,7 @@ class TinyTribeRuntime:
                     # Training stored features as float16: round-trip to match.
                     pred = self.model(tf.half().float(), af.half().float(), vf.half().float(),
                                       torch.zeros(B, dtype=torch.long, device=device))["prediction"]
-                    results.append(stitch(c, pred.transpose(1, 2).float().cpu().numpy()))
+                    results.append((*stitch(c, pred.transpose(1, 2).float().cpu().numpy()), objects))
             return results
         finally:
             if device != "cpu":
@@ -325,7 +339,29 @@ class TinyTribeRuntime:
 
     def predict(self, video_path: str | None, audio: np.ndarray | None, duration: float) -> tuple[np.ndarray, np.ndarray]:
         """CPU convenience: prepare + infer one clip."""
-        return self.infer([self.prepare(video_path, audio, duration)], "cpu")[0]
+        times, acts, _objects = self.infer([self.prepare(video_path, audio, duration)], "cpu")[0]
+        return times, acts
+
+
+def clean_label(raw: str) -> str:
+    """ImageNet names like 'tabby, tabby cat' -> 'tabby cat' (most readable synonym)."""
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if not parts:
+        return str(raw)
+    best = max(parts, key=lambda p: (len(p.split()) > 1, -len(p))) if len(parts) > 1 else parts[0]
+    return best.replace("_", " ")
+
+
+def top_labels(probs: np.ndarray, times: np.ndarray, id2label: dict, k: int = 3,
+               min_p: float = 0.08) -> list[dict]:
+    """Top-k labels per sampled frame: [{"t": s, "labels": [{"name", "p"}]}]."""
+    out = []
+    for row, t in zip(probs, times):
+        idx = np.argsort(row)[::-1][:k]
+        labels = [{"name": clean_label(id2label.get(int(i), id2label.get(str(int(i)), str(int(i))))),
+                   "p": round(float(row[i]), 3)} for i in idx if row[i] >= min_p]
+        out.append({"t": round(float(t), 2), "labels": labels})
+    return out
 
 
 def stitch(c: PreparedClip, pred: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

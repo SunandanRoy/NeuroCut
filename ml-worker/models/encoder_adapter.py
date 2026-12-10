@@ -62,12 +62,15 @@ class EncoderOutput:
                  (P=1000) or "fsaverage5" (P=20484).
     hemodynamic_lag_s: how far the prediction lags the stimulus; atlas_mapper
                  shifts it back so timestamps line up with the video.
+    objects:     optional per-frame image labels [{"t", "labels": [{"name", "p"}]}]
+                 from the vision backbone (neural engines only).
     """
 
     activations: np.ndarray
     tr: float
     space: str
     hemodynamic_lag_s: float = 0.0
+    objects: list = field(default_factory=list)
 
 
 class BaseEncoder(ABC):
@@ -161,6 +164,25 @@ class MockEncoder(BaseEncoder):
         out[:, YEO7.index("DorsAttn")] -= 2.2 * dip
         out[:, YEO7.index("SalVentAttn")] -= 1.4 * dip
         out[:, YEO7.index("Cont")] += 1.8 * dip
+        return out
+
+    _SCENES = [["person", "microphone", "studio couch"], ["laptop computer", "desk", "monitor"],
+               ["golden retriever", "lawn mower", "park bench"], ["leaf", "pot plant", "greenhouse"],
+               ["bar chart", "web site", "notebook computer"], ["sunlight", "lakeside", "seashore"]]
+
+    def encode(self, media: MediaInput) -> EncoderOutput:
+        out = super().encode(media)
+        # Synthetic object labels (1 per second) so Demo Mode shows the track.
+        key = media.content_hash or f"{media.id}:{media.label}"
+        rng = np.random.default_rng(int(hashlib.sha256(key.encode()).hexdigest()[8:16], 16))
+        scene, objects = int(rng.integers(len(self._SCENES))), []
+        for t in range(int(np.ceil(media.duration_s))):
+            if t and rng.random() < 0.15:
+                scene = int(rng.integers(len(self._SCENES)))
+            names = self._SCENES[scene]
+            ps = np.sort(rng.dirichlet([6, 2, 1]))[::-1]
+            objects.append({"t": float(t), "labels": [{"name": n, "p": round(float(p), 3)} for n, p in zip(names, ps)]})
+        out.objects = objects
         return out
 
 
@@ -292,8 +314,8 @@ class TinyTribeEncoder(BaseEncoder):
 
     def infer_batch(self, prepared: list, device: str = "cpu") -> list[EncoderOutput]:
         rt = self.load()
-        return [EncoderOutput(acts, self.tr, _vertex_space(acts.shape[1]), self.hemodynamic_lag_s)
-                for _times, acts in rt.infer(prepared, device)]
+        return [EncoderOutput(acts, self.tr, _vertex_space(acts.shape[1]), self.hemodynamic_lag_s, objects)
+                for _times, acts, objects in rt.infer(prepared, device)]
 
     def encode_batch(self, medias: list[MediaInput]) -> list[EncoderOutput]:
         return self.infer_batch(self.prepare_batch(medias), "cpu")

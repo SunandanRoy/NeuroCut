@@ -179,3 +179,16 @@ def test_transcription_failure_never_fails_analysis(monkeypatch, sample_video):
 
     monkeypatch.setattr(transcriber, "_model", lambda: Broken())
     assert transcriber.transcribe(pm.audio_path) == []
+
+
+def test_result_carries_objects_and_scene_track(sample_video):
+    pm = preprocess(sample_video)
+    media = MediaInput("A", pm.duration_s, pm.video_path, pm.audio_path, label="clip", content_hash=pm.content_hash)
+    res = pipeline.analyze([media], MockEncoder(), "single")
+    v = res["variants"][0]
+    assert res["schema_version"] == pipeline.SCHEMA_VERSION
+    assert v["objects"] and all(o["t"] <= v["duration_s"] for o in v["objects"])
+    sc = v["scene"]
+    assert any(abs(c - 3.0) < 1.0 for c in sc["cuts"])  # testsrc -> red cut at 3 s
+    assert len(sc["motion"]) == len(sc["loudness"]) == len(sc["speech_rate"]) == len(v["times"])
+    assert all(0 <= x <= 100 for x in sc["motion"] + sc["loudness"])

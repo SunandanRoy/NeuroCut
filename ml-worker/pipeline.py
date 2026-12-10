@@ -11,13 +11,14 @@ from typing import Callable
 import numpy as np
 
 import config
+from media.features import scene_track
 from media.preprocessor import MediaError, preprocess
 from media.script_previs import ScriptError
 from media.transcriber import transcribe
 from models import atlas_mapper as am
 from models.encoder_adapter import BaseEncoder, EncoderOutput, MediaInput, get_encoder
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 EncodeFn = Callable[[list[MediaInput]], list[EncoderOutput]]
 
 
@@ -41,7 +42,7 @@ def analyze(medias: list[MediaInput], encoder: BaseEncoder, mode: str,
     series = [am.build_series(o, m.duration_s) for o, m in zip(outputs, medias)]
     med, sd = am.normalisation_stats(series)  # pooled across variants => relative scores
     variants, summaries = [], {}
-    for i, (m, s) in enumerate(zip(medias, series)):
+    for i, (m, s, o) in enumerate(zip(medias, series, outputs)):
         metrics = am.compute_metrics(s, med, sd)
         summary = am.summarize(s.times, metrics)
         summaries[m.id] = summary
@@ -54,6 +55,9 @@ def analyze(medias: list[MediaInput], encoder: BaseEncoder, mode: str,
             "summary": summary,
             "flagged_events": am.detect_anomalies(s.times, metrics, m.words, m.id),
             "transcript": [{"text": w.text, "start": round(w.start, 2), "end": round(w.end, 2)} for w in m.words],
+            # What is on screen (neural engines only) and measured editing rhythm.
+            "objects": [ob for ob in (o.objects or []) if ob["t"] <= m.duration_s + 1e-6],
+            "scene": scene_track(m, s.times),
             **((metas or [{}] * len(medias))[i]),
         })
     ranking = am.rank_variants(summaries) if len(medias) > 1 else None

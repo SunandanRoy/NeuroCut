@@ -170,3 +170,29 @@ def features_to_networks(f: Features, step: float = 0.5) -> np.ndarray:
     nets[:, YEO7.index("Default")] = 0.7 * speech - 0.6 * overspeed - 0.4 * silence - 0.2 * cplx
     # AV coupling proxy: Visual and SomMot co-vary when on-screen motion tracks sound.
     return np.stack([_smooth(nets[:, j], 1.0 / step) for j in range(7)], axis=1).astype(np.float32)
+
+
+def scene_track(media: MediaInput, times: np.ndarray) -> dict:
+    """Measured, engine-independent annotations for the editor timeline:
+    hard cuts, and motion / loudness / speech pace on the output grid.
+    Motion and loudness are scaled 0-100 within the video (relative)."""
+    try:
+        f = extract_features(media)
+    except Exception:  # noqa: BLE001 - annotations are optional
+        return {"cuts": [], "motion": [], "loudness": [], "speech_rate": []}
+
+    def rel(x: np.ndarray) -> list[float]:
+        if not np.any(x):
+            return [0.0] * len(times)
+        y = _resample(f.t, x, times)
+        lo, hi = np.percentile(x, 5), np.percentile(x, 95)
+        return [round(float(v), 1) for v in np.clip((y - lo) / ((hi - lo) or 1) * 100, 0, 100)]
+
+    cut_t = f.t[f.cuts > 0]
+    cuts = [round(float(c), 2) for i, c in enumerate(cut_t) if i == 0 or c - cut_t[i - 1] > 0.75]
+    return {
+        "cuts": cuts,
+        "motion": rel(f.motion),
+        "loudness": rel(f.loudness) if np.any(f.loudness) else [0.0] * len(times),
+        "speech_rate": [round(float(v), 2) for v in _resample(f.t, f.speech_rate, times)],
+    }

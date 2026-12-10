@@ -1,18 +1,13 @@
 "use client";
-import { useEffect, useState } from "react";
-import { fmtTime } from "./MetricChart";
-import ImpactSimulator, { EVENT_PLAIN } from "./ImpactSimulator";
+import { useEffect, useMemo, useState } from "react";
+import { ArrowUpRight, Check, Copy, LoaderCircle, Sparkles } from "lucide-react";
+import ImpactSimulator from "./ImpactSimulator";
+import { PanelHeader, SeverityBadge } from "./kit";
 import { buildDiagnoseRequest } from "@/lib/diagnose";
-import { whatIf } from "@/lib/insights";
+import { fmt, whatIf } from "@/lib/insights";
 import { METRIC_SYSTEMS, SYSTEM_BY_ID, type SystemId } from "@/lib/brain";
-import { METRIC_LABELS, type AnalysisResult, type DiagnoseResponse, type FixCard, type FlaggedEvent, type Variant } from "@/lib/types";
-
-const SEVERITY: Record<FlaggedEvent["severity"], { icon: string; label: string; cls: string }> = {
-  high: { icon: "▲", label: "High", cls: "text-[#eb6263] border-[#eb6263]/40" },
-  medium: { icon: "◆", label: "Medium", cls: "text-[#d28e05] border-[#d28e05]/40" },
-  low: { icon: "●", label: "Low", cls: "text-[#9c9c9c] border-[#9c9c9c]/40" },
-};
-
+import { EVENT_INFO } from "@/lib/events";
+import { METRIC_LABELS, type AnalysisResult, type DiagnoseResponse, type FixCard, type Variant } from "@/lib/types";
 
 function CopyButton({ text }: { text: string }) {
   const [done, setDone] = useState(false);
@@ -23,12 +18,16 @@ function CopyButton({ text }: { text: string }) {
         setDone(true);
         setTimeout(() => setDone(false), 1500);
       }}
-      className="rounded border border-[var(--border)] px-2 py-0.5 text-xs muted hover:text-white"
+      className="btn btn-quiet btn-sm"
+      aria-label="Copy rewrite"
     >
+      {done ? <Check size={13} /> : <Copy size={13} />}
       {done ? "Copied" : "Copy"}
     </button>
   );
 }
+
+const SEV_ORDER = { high: 0, medium: 1, low: 2 } as const;
 
 export default function FixerPanel({
   result,
@@ -52,7 +51,10 @@ export default function FixerPanel({
     setError("");
   }, [variant]);
 
-  const events = variant.flagged_events;
+  const events = useMemo(
+    () => [...variant.flagged_events].sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity] || a.start_s - b.start_s),
+    [variant],
+  );
 
   async function generate() {
     setLoading(true);
@@ -74,100 +76,89 @@ export default function FixerPanel({
     }
   }
 
+  const has = Object.keys(cards).length > 0;
   return (
-    <section className="card fade-up space-y-4 p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--accent-2)]">Edit fixer</div>
-          <h3 className="text-lg font-semibold">
-            {events.length ? `${events.length} moment${events.length > 1 ? "s" : ""} to fix in ${variant.label}` : `${variant.label}: nothing to fix 🎉`}
-          </h3>
-          <p className="text-xs muted">
-            {events.length
-              ? "Generate fixes to get an exact cut instruction and a rewritten line for each one. Only the timestamps and 3 transcript lines are sent to the AI."
-              : "No problem moments detected. Nice cut."}
-          </p>
-        </div>
-        {events.length > 0 && (
-          <button
-            onClick={generate}
-            disabled={loading}
-            className="btn-primary px-4 py-2 text-sm"
-          >
-            {loading ? "✍️ Writing fixes…" : Object.keys(cards).length ? "↻ Regenerate fixes" : "✨ Generate fixes"}
-          </button>
-        )}
-      </div>
-      <ImpactSimulator key={variant.id} variant={variant} />
-      {error && <p className="mb-2 text-sm text-[#eb6263]">Could not generate fixes: {error}</p>}
-      {provider && (
-        <p className="mb-2 text-xs muted">
-          {provider === "rules" ? "Rule-based suggestions (no AI key configured or AI quota exhausted)." : `Written by ${provider}.`}
-        </p>
-      )}
-      <ol className="grid gap-3 xl:grid-cols-2">
-        {events.map((e) => {
-          const c = cards[e.id];
-          const sev = SEVERITY[e.severity];
-          const plain = EVENT_PLAIN[e.type];
-          const gain = whatIf(variant, [e]).gain;
-          return (
-            <li key={e.id} className="rounded-2xl border border-[var(--border)] bg-white/[0.03] p-4 transition hover:border-[var(--accent)]/40">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  onClick={() => onJump(e.start_s)}
-                  className="rounded-lg bg-black/40 px-2 py-1 font-mono text-xs hover:bg-black/70"
-                  title="Jump video to this moment"
-                >
-                  ▶ {fmtTime(e.start_s)}–{fmtTime(e.end_s)}
-                </button>
-                <span className={`rounded border px-1.5 py-0.5 text-xs ${sev.cls}`}>
-                  {sev.icon} {sev.label}
-                </span>
-                <span className="text-sm font-semibold">
-                  {plain.emoji} {c?.title ?? plain.name}
-                </span>
-                <span className="ml-auto text-xs muted">
-                  {METRIC_LABELS[e.metric]} {Math.round(e.value)} vs {Math.round(e.baseline)} nearby
-                </span>
-              </div>
-              <p className="mt-2 text-sm muted">{plain.plain}</p>
-              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
-                <span className="muted">Brain systems involved:</span>
-                {METRIC_SYSTEMS[e.metric].map((id) => (
-                  <button key={id} className="chip hover:bg-white/10" onClick={() => onSystem?.(id)}>
-                    {SYSTEM_BY_ID[id].emoji} {SYSTEM_BY_ID[id].name}
-                  </button>
-                ))}
-                {gain > 0 && <span className="chip ml-auto text-[#3fd99a]">Fixing this: about +{gain} NeuroScore</span>}
-              </div>
-              {e.transcript_context.length > 0 && (
-                <blockquote className="mt-2 border-l-2 border-[var(--border)] pl-3 text-xs italic muted">
-                  {e.transcript_context.join(" / ")}
-                </blockquote>
-              )}
-              {c && (
-                <div className="mt-3 space-y-2 text-sm">
-                  {c.diagnosis && <p>{c.diagnosis}</p>}
-                  <div>
-                    <div className="text-xs uppercase tracking-wide muted">Cut instruction</div>
-                    <p>{c.cut_instruction}</p>
+    <section className="panel">
+      <PanelHeader
+        eyebrow="Fixes"
+        title={events.length ? `${events.length} moment${events.length > 1 ? "s" : ""} to improve` : "Nothing flagged"}
+        sub={
+          events.length
+            ? "Generate an exact cut instruction and a rewritten line for each moment. Only timestamps and up to 3 transcript lines are sent to the AI."
+            : "No moments moved far enough from the surrounding footage to flag."
+        }
+        right={
+          events.length > 0 && (
+            <button onClick={generate} disabled={loading} className="btn btn-primary">
+              {loading ? <LoaderCircle size={14} className="animate-spin" /> : <Sparkles size={14} />}
+              {loading ? "Writing fixes" : has ? "Regenerate" : "Generate fixes"}
+            </button>
+          )
+        }
+      />
+      {events.length > 0 && (
+        <div className="space-y-4 p-4">
+          <ImpactSimulator key={variant.id} variant={variant} />
+          {error && <p className="text-[13px] text-[var(--status-high)]">Could not generate fixes: {error}</p>}
+          {provider && (
+            <p className="text-[12px] subtle">
+              {provider === "rules" ? "Rule-based suggestions (no AI key configured, or AI quota used up)." : `Written by ${provider}.`}
+            </p>
+          )}
+          <ol className="grid gap-3 lg:grid-cols-2">
+            {events.map((e) => {
+              const c = cards[e.id];
+              const info = EVENT_INFO[e.type];
+              const gain = whatIf(variant, [e]).gain;
+              return (
+                <li key={e.id} className="inset flex flex-col p-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SeverityBadge severity={e.severity} />
+                    <span className="text-[14px] font-medium">{c?.title ?? info.name}</span>
+                    <button className="btn btn-quiet btn-sm num ml-auto" onClick={() => onJump(e.start_s)} title="Jump to this moment">
+                      {fmt(e.start_s)}–{fmt(e.end_s)} <ArrowUpRight size={12} />
+                    </button>
                   </div>
-                  {c.script_rewrite && (
-                    <div>
-                      <div className="flex items-center gap-2 text-xs uppercase tracking-wide muted">
-                        Script rewrite <span className="normal-case">(~{c.target_words} words to keep timing)</span>
-                        <CopyButton text={c.script_rewrite} />
+                  <p className="mt-2 text-[13px] muted">{c?.diagnosis || info.plain}</p>
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[12px]">
+                    <span className="tag num">
+                      {METRIC_LABELS[e.metric]} {Math.round(e.value)} vs {Math.round(e.baseline)} nearby
+                    </span>
+                    {METRIC_SYSTEMS[e.metric].map((id) => (
+                      <button key={id} className="tag hover:text-[var(--text-primary)]" onClick={() => onSystem?.(id)}>
+                        {SYSTEM_BY_ID[id].name}
+                      </button>
+                    ))}
+                    {gain > 0 && <span className="tag num" style={{ color: "var(--status-good)" }}>+{gain} if fixed</span>}
+                  </div>
+                  {e.transcript_context.length > 0 && (
+                    <blockquote className="mt-3 border-l-2 border-[var(--border-strong)] pl-3 text-[12px] italic subtle">
+                      {e.transcript_context.join(" / ")}
+                    </blockquote>
+                  )}
+                  {c && (
+                    <div className="mt-3 space-y-3 border-t border-[var(--border)] pt-3 text-[13px]">
+                      <div>
+                        <div className="eyebrow mb-0.5">Cut instruction</div>
+                        <p>{c.cut_instruction}</p>
                       </div>
-                      <p className="font-medium">{c.script_rewrite}</p>
+                      {c.script_rewrite && (
+                        <div>
+                          <div className="flex items-center justify-between">
+                            <div className="eyebrow">Rewrite · about {c.target_words} words to keep timing</div>
+                            <CopyButton text={c.script_rewrite} />
+                          </div>
+                          <p className="font-medium">{c.script_rewrite}</p>
+                        </div>
+                      )}
                     </div>
                   )}
-                </div>
-              )}
-            </li>
-          );
-        })}
-      </ol>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      )}
     </section>
   );
 }

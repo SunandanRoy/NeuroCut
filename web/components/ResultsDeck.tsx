@@ -1,14 +1,13 @@
 "use client";
 import { useCallback, useRef, useState } from "react";
-import ReportCard from "./ReportCard";
-import TimelinePlayer, { type SeekRequest } from "./TimelinePlayer";
-import BrainExplorer from "./BrainExplorer";
+import Overview from "./Overview";
+import Studio, { type SeekRequest } from "./Studio";
+import TrackTimeline from "./TrackTimeline";
 import FixerPanel from "./FixerPanel";
 import type { AnalysisResult, Variant } from "@/lib/types";
 import type { SystemId } from "@/lib/brain";
 
-/** Full results experience for one video: report card, synced player and
- *  live brain map, brain explorer, and the fixer with its impact simulator. */
+/** Full results workspace for one video. */
 export default function ResultsDeck({
   result,
   variant,
@@ -19,28 +18,29 @@ export default function ResultsDeck({
   videoUrl?: string | null;
 }) {
   const [seek, setSeek] = useState<SeekRequest | null>(null);
+  const [time, setTime] = useState(0);
   const [system, setSystem] = useState<SystemId>("DorsAttn");
-  const playerRef = useRef<HTMLDivElement>(null);
-  const explorerRef = useRef<HTMLDivElement>(null);
+  // Highlight on the brain only once the user picks a system (click again to clear).
+  const [highlight, setHighlight] = useState<SystemId | null>(null);
+  const studioRef = useRef<HTMLDivElement>(null);
 
-  const jump = useCallback((t: number) => {
+  const jump = useCallback((t: number, scroll = true) => {
     setSeek({ t, nonce: Date.now() });
-    playerRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (scroll) studioRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, []);
   const pickSystem = useCallback((id: SystemId, scroll = false) => {
     setSystem(id);
-    if (scroll) explorerRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    setHighlight((h) => (h === id && !scroll ? null : id));
+    if (scroll) studioRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, []);
 
   return (
-    <div className="space-y-5">
-      <ReportCard variant={variant} engine={result.engine} onJump={jump} />
-      <div ref={playerRef} className="scroll-mt-4">
-        <TimelinePlayer variant={variant} videoUrl={videoUrl} seek={seek} selected={system} onSelectSystem={(id) => pickSystem(id, true)} />
+    <div className="space-y-4">
+      <Overview result={result} variant={variant} onJump={jump} />
+      <div ref={studioRef} className="scroll-mt-20">
+        <Studio variant={variant} videoUrl={videoUrl} seek={seek} onTime={setTime} selected={system} highlight={highlight} onSelect={pickSystem} />
       </div>
-      <div ref={explorerRef} className="scroll-mt-4">
-        <BrainExplorer variant={variant} selected={system} onSelect={(id) => pickSystem(id)} onJump={jump} />
-      </div>
+      <TrackTimeline variant={variant} time={time} onSeek={(t) => jump(t, false)} isNeural={result.engine.is_neural} />
       <FixerPanel result={result} variant={variant} onJump={jump} onSystem={(id) => pickSystem(id, true)} />
     </div>
   );

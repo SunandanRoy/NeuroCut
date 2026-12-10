@@ -1,4 +1,4 @@
-// Mirrors ml-worker/pipeline.py (schema_version 1.0). Keep in sync.
+// Mirrors ml-worker/pipeline.py (schema_version 1.1). Keep in sync.
 export const METRICS = [
   "attention",
   "comprehension",
@@ -46,6 +46,19 @@ export interface Summary extends Record<MetricKey, number> {
   neuro_score: number;
 }
 
+export interface ObjectFrame {
+  t: number;
+  labels: { name: string; p: number }[];
+}
+
+/** Measured editing rhythm on the output grid (engine-independent). */
+export interface SceneTrack {
+  cuts: number[];
+  motion: number[];
+  loudness: number[];
+  speech_rate: number[];
+}
+
 export interface Variant {
   id: string;
   label: string;
@@ -55,6 +68,9 @@ export interface Variant {
   summary: Summary;
   flagged_events: FlaggedEvent[];
   transcript: { text: string; start: number; end: number }[];
+  /** Image-classifier labels, ~1 per second (neural engine only; may be empty). */
+  objects?: ObjectFrame[];
+  scene?: SceneTrack;
   truncated?: boolean;
   original_duration_s?: number;
   tts_engine?: string;
@@ -77,6 +93,7 @@ export interface Engine {
   licence: string;
   degraded: boolean;
   note: string;
+  requested?: string;
 }
 
 export interface AnalysisResult {

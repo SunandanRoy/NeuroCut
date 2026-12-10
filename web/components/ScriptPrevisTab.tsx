@@ -38,48 +38,44 @@ export default function ScriptPrevisTab({ demo }: { demo: boolean }) {
 
   return (
     <div className="space-y-4">
-      <div className="card space-y-3 p-5">
-        <div className="flex items-center justify-between">
+      <section className="panel">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] px-4 py-3">
           <div>
-            <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--accent-2)]">Before you shoot</div>
-            <label htmlFor="script" className="text-lg font-semibold">Paste your script and hear how it lands</label>
-            <p className="text-xs muted">We record a scratch voiceover, build a storyboard animatic and run it through the simulated viewer.</p>
+            <div className="eyebrow">Script</div>
+            <label htmlFor="script" className="text-[15px] font-semibold tracking-tight">Test a script before you shoot</label>
+            <p className="mt-0.5 text-[13px] muted">
+              We synthesise a scratch voiceover, build a storyboard animatic and run it through the simulated viewer. Best for
+              pacing and clarity; visuals are placeholders.
+            </p>
           </div>
-          <span className={`text-xs tabular-nums ${words > MAX_WORDS ? "text-[#eb6263]" : "muted"}`}>
-            {words}/{MAX_WORDS} words
+          <span className={`num text-[12px] ${words > MAX_WORDS ? "text-[var(--status-high)]" : "subtle"}`}>
+            {words} / {MAX_WORDS} words
           </span>
         </div>
-        <textarea
-          id="script"
-          value={script}
-          onChange={(e) => setScript(e.target.value)}
-          rows={7}
-          className="w-full rounded-xl border border-[var(--border)] bg-black/30 p-3 text-sm leading-relaxed outline-none transition focus:border-[var(--accent)] focus:shadow-[0_0_0_3px_rgba(155,140,255,0.2)]"
-          placeholder="Hook, body, call to action…"
-          readOnly={demo}
-        />
-        <div className="flex flex-wrap items-center gap-3">
-          <select
-            value={voice}
-            onChange={(e) => setVoice(e.target.value)}
-            className="rounded-lg border border-[var(--border)] bg-black/30 px-2 py-2 text-sm"
-            disabled={demo}
-          >
-            {VOICES.map((v) => (
-              <option key={v}>{v}</option>
-            ))}
-          </select>
-          <button
-            onClick={run}
-            disabled={!!status || !words || words > MAX_WORDS}
-            className="btn-primary px-5 py-2 text-sm"
-          >
-            {demo ? "▶ Show demo simulation" : status ? "Simulating…" : "🧠 Simulate viewer response"}
-          </button>
-          {demo && <span className="text-xs muted">Demo Mode: showing a pre-computed simulation.</span>}
+        <div className="space-y-3 p-4">
+          <textarea
+            id="script"
+            value={script}
+            onChange={(e) => setScript(e.target.value)}
+            rows={7}
+            className="field leading-relaxed"
+            placeholder="Hook, body, call to action…"
+            readOnly={demo}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <select value={voice} onChange={(e) => setVoice(e.target.value)} className="field w-auto" disabled={demo} aria-label="Voice">
+              {VOICES.map((v) => (
+                <option key={v}>{v}</option>
+              ))}
+            </select>
+            <button onClick={run} disabled={!!status || !words || words > MAX_WORDS} className="btn btn-primary btn-lg">
+              {demo ? "Show sample simulation" : status ? "Simulating…" : "Simulate viewer response"}
+            </button>
+            {demo && <span className="text-[12px] subtle">Demo Mode: pre-computed sample.</span>}
+          </div>
+          {error && <p className="text-[13px] text-[var(--status-high)]">{error}</p>}
         </div>
-        {error && <p className="text-sm text-[#eb6263]">{error}</p>}
-      </div>
+      </section>
       {status && <AnalysisLoader status={status} kind="script" />}
       {result && !status && <ResultsDeck result={result} variant={result.variants[0]} videoUrl={videoUrl} />}
     </div>
