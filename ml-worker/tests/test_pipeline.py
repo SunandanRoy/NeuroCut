@@ -164,3 +164,18 @@ def test_script_previs_offline(tmp_path):
     assert res.tts_engine == "offline-estimate"
     assert probe(res.video_path)["has_video"]
     assert 2 < res.duration_s < 10
+
+
+def test_transcription_failure_never_fails_analysis(monkeypatch, sample_video):
+    from media import transcriber
+
+    pm = preprocess(sample_video)
+    monkeypatch.setattr(config, "MOCK_INFERENCE", False)
+
+    class Broken:
+        def transcribe(self, audio, **kw):
+            assert not isinstance(audio, str)  # waveform, never a path (PyAV-free)
+            raise TypeError("open() got an unexpected keyword argument 'metadata_errors'")
+
+    monkeypatch.setattr(transcriber, "_model", lambda: Broken())
+    assert transcriber.transcribe(pm.audio_path) == []

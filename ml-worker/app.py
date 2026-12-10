@@ -60,10 +60,16 @@ def _warm_up() -> None:
 @GPU(duration=config.GPU_DURATION_S)  # 30 s: quota is charged for the declared duration
 def _gpu_infer(prepared: list):
     """The ONLY GPU function: network forward passes on pre-processed inputs."""
+    import time
+
     import torch
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    return ENCODER.infer_batch(prepared, device)
+    t0 = time.perf_counter()
+    out = ENCODER.infer_batch(prepared, device)
+    log.info("gpu_infer: %d video(s) on %s in %.2fs (budget %ds)", len(prepared), device,
+             time.perf_counter() - t0, config.GPU_DURATION_S)
+    return out
 
 
 def _encode(medias):
