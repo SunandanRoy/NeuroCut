@@ -20,6 +20,7 @@ Full spec: `PRD.md`. These rules win over convenience.
   transcription, processors/mel, edge-tts all run in `prepare_batch()` BEFORE the GPU call.
 - Never request a GPU if the model is not loaded (`prepare_batch` raises first).
 - A tournament (2–3 cuts) = ONE GPU call. Never loop GPU calls per video.
+- Never pin `spaces` in requirements.txt (the Space installs its own version); keep torch ≤ 2.13.
 - Default engine `tiny-tribe` (Tiny-TRIBE v3). Weights load on CPU in a background warm-up
   thread at start; never inside the GPU window or on page load. CPU parts use `torch.set_num_threads(2)`. Tiny-TRIBE clips are 5 s / 5 steps, text features are zeros,
   features round-trip through float16: keep this identical to the model's training code.
