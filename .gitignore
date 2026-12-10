@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+*.mp4
+*.wav
+*.mp3
+!web/public/**/*.mp4
+.env
+.env*.local
+.DS_Store

@@ -1,0 +1,96 @@
+"""Orchestration shared by app.py, tests and scripts. No Gradio imports here.
+
+`encode_fn` is injected so app.py can wrap it in @spaces.GPU while tests and
+the CPU engines call it directly.
+"""
+from __future__ import annotations
+
+import hashlib
+from typing import Callable
+
+import numpy as np
+
+import config
+from media.preprocessor import MediaError, preprocess
+from media.transcriber import transcribe
+from models import atlas_mapper as am
+from models.encoder_adapter import BaseEncoder, EncoderOutput, MediaInput, get_encoder
+
+SCHEMA_VERSION = "1.0"
+EncodeFn = Callable[[list[MediaInput]], list[EncoderOutput]]
+
+
+def _r(x: np.ndarray, nd: int = 1) -> list[float]:
+    return [round(float(v), nd) for v in x]
+
+
+def prepare(path: str, vid: str, label: str) -> tuple[MediaInput, dict]:
+    pm = preprocess(path)
+    words = transcribe(pm.audio_path)
+    media = MediaInput(id=vid, duration_s=pm.duration_s, video_path=pm.video_path, audio_path=pm.audio_path,
+                       words=words, label=label, content_hash=pm.content_hash)
+    meta = {"truncated": pm.truncated, "original_duration_s": round(pm.original_duration_s, 2)}
+    return media, meta
+
+
+def analyze(medias: list[MediaInput], encoder: BaseEncoder, mode: str,
+            encode_fn: EncodeFn | None = None, metas: list[dict] | None = None,
+            engine_note: str = "", degraded: bool = False) -> dict:
+    outputs = (encode_fn or encoder.encode_batch)(medias)
+    series = [am.build_series(o, m.duration_s) for o, m in zip(outputs, medias)]
+    med, sd = am.normalisation_stats(series)  # pooled across variants => relative scores
+    variants, summaries = [], {}
+    for i, (m, s) in enumerate(zip(medias, series)):
+        metrics = am.compute_metrics(s, med, sd)
+        summary = am.summarize(s.times, metrics)
+        summaries[m.id] = summary
+        variants.append({
+            "id": m.id,
+            "label": m.label or f"Cut {m.id}",
+            "duration_s": round(m.duration_s, 2),
+            "times": _r(s.times, 2),
+            "metrics": {k: _r(v) for k, v in metrics.items()},
+            "summary": summary,
+            "flagged_events": am.detect_anomalies(s.times, metrics, m.words, m.id),
+            "transcript": [{"text": w.text, "start": round(w.start, 2), "end": round(w.end, 2)} for w in m.words],
+            **((metas or [{}] * len(medias))[i]),
+        })
+    ranking = am.rank_variants(summaries) if len(medias) > 1 else None
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "mode": mode,
+        "engine": {**encoder.describe(), "degraded": degraded, "note": engine_note},
+        "metric_labels": am.METRIC_LABELS,
+        "variants": variants,
+        "ranking": ranking,
+        "winner": ranking[0]["id"] if ranking else None,
+    }
+
+
+def analyze_paths(paths: list[str], labels: list[str] | None, mode: str,
+                  encoder: BaseEncoder | None = None, encode_fn: EncodeFn | None = None) -> dict:
+    paths = [p for p in paths if p]
+    if not paths:
+        raise MediaError("Upload at least one video.")
+    if len(paths) > config.MAX_TOURNAMENT_VARIANTS:
+        raise MediaError(f"At most {config.MAX_TOURNAMENT_VARIANTS} cuts per tournament.")
+    labels = labels or []
+    medias, metas = [], []
+    for i, p in enumerate(paths):
+        vid = "ABC"[i]
+        media, meta = prepare(p, vid, labels[i] if i < len(labels) and labels[i] else f"Cut {vid}")
+        medias.append(media)
+        metas.append(meta)
+    return analyze(medias, encoder or get_encoder(), mode, encode_fn, metas)
+
+
+def analyze_script(script: str, voice: str | None = None, encoder: BaseEncoder | None = None,
+                   encode_fn: EncodeFn | None = None) -> tuple[dict, str]:
+    from media.script_previs import build_previs
+
+    pv = build_previs(script, voice)
+    media = MediaInput(id="A", duration_s=pv.duration_s, video_path=pv.video_path, audio_path=pv.audio_path,
+                       words=pv.words, label="Script draft", content_hash="script:" + hashlib.sha256(script.encode()).hexdigest())
+    result = analyze([media], encoder or get_encoder(), "script", encode_fn,
+                     [{"tts_engine": pv.tts_engine}])
+    return result, pv.video_path

@@ -1,0 +1,40 @@
+name: Sync ml-worker to Hugging Face Space
+
+on:
+  push:
+    branches: [main]
+    paths: ["ml-worker/**", ".github/workflows/sync-hf-space.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: hf-space-sync
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install numpy pillow pytest
+      - run: cd ml-worker && MOCK_INFERENCE=true python -m pytest -q tests
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    # Requires repo secret HF_TOKEN (write) and repo variable HF_SPACE (e.g. user/neurocut-worker).
+    if: ${{ vars.HF_SPACE != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install "huggingface_hub>=0.30"
+      - name: Upload ml-worker folder to the Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          hf upload "${{ vars.HF_SPACE }}" ml-worker . --repo-type=space \
+            --exclude "tests/*" --exclude "**/__pycache__/*" \
+            --commit-message "Sync from GitHub ${GITHUB_SHA::7}"

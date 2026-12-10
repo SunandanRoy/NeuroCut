@@ -1,0 +1,270 @@
+"""Unified brain-encoder interface (PRD §3).
+
+Everything downstream (atlas_mapper, pipeline, web) only sees `EncoderOutput`.
+Swapping engines is a one-line env change: NEUROCUT_ENCODER=<name>.
+
+Engines
+-------
+mock       Deterministic synthetic signals. No media decoding. Tests / CI / sandbox.
+heuristic  CPU proxy built from measurable stimulus features (cuts, motion,
+           loudness, speech rate...). NOT a neural model. Costs zero GPU quota,
+           so it is the default free engine and the automatic fallback when the
+           ZeroGPU daily quota runs out.
+tribe-v2   Meta TRIBE v2 (facebook/tribev2, CC-BY-NC-4.0 -> non-commercial only).
+tiny-tribe Placeholder for the distilled model named in the PRD; the repo could
+           not be located, so it is unimplemented until a link is provided.
+mirage     EPFL MIRAGE (epfl-neuroai/mirage). Needs the frozen 30B Qwen3-Omni
+           backbone (~60-80 GB VRAM) -> paid GPU only. Licence must be verified
+           before any commercial use.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+
+import numpy as np
+
+import config
+
+YEO7 = ("Visual", "SomMot", "DorsAttn", "SalVentAttn", "Limbic", "Cont", "Default")
+
+
+@dataclass
+class Word:
+    text: str
+    start: float
+    end: float
+
+
+@dataclass
+class MediaInput:
+    id: str
+    duration_s: float
+    video_path: str | None = None
+    audio_path: str | None = None
+    words: list[Word] = field(default_factory=list)
+    label: str = ""
+    content_hash: str = ""
+
+
+@dataclass
+class EncoderOutput:
+    """Raw encoder prediction for one media item.
+
+    activations: (T, P) array sampled every `tr` seconds starting at t=0.
+    space:       "yeo7" (P=7, columns in YEO7 order), "schaefer1000_7net"
+                 (P=1000) or "fsaverage5" (P=20484).
+    hemodynamic_lag_s: how far the prediction lags the stimulus; atlas_mapper
+                 shifts it back so timestamps line up with the video.
+    """
+
+    activations: np.ndarray
+    tr: float
+    space: str
+    hemodynamic_lag_s: float = 0.0
+
+
+class BaseEncoder(ABC):
+    name: str = "base"
+    space: str = "yeo7"
+    tr: float = 2.0
+    hemodynamic_lag_s: float = 0.0
+    requires_gpu: bool = False
+    is_neural: bool = False
+    licence: str = ""
+
+    @abstractmethod
+    def encode_segment(self, media: MediaInput, start: float, end: float) -> np.ndarray:
+        """Return (T, P) activations for [start, end) sampled every self.tr s."""
+
+    def encode(self, media: MediaInput) -> EncoderOutput:
+        # PRD §3: never feed >20 s windows; models have no cross-chunk memory.
+        chunks: list[np.ndarray] = []
+        start = 0.0
+        while start < media.duration_s - 1e-6:
+            end = min(start + config.SEGMENT_S, media.duration_s)
+            n_expected = max(1, int(math.ceil((end - start) / self.tr - 1e-9)))
+            seg = np.asarray(self.encode_segment(media, start, end), dtype=np.float32)
+            chunks.append(_fit_length(seg, n_expected))
+            start = end
+        acts = np.concatenate(chunks, axis=0) if chunks else np.zeros((1, 7), np.float32)
+        return EncoderOutput(acts, self.tr, self.space, self.hemodynamic_lag_s)
+
+    def encode_batch(self, medias: list[MediaInput]) -> list[EncoderOutput]:
+        """One call for the whole tournament => one ZeroGPU quota hit."""
+        return [self.encode(m) for m in medias]
+
+    def describe(self) -> dict:
+        return {
+            "name": self.name,
+            "space": self.space,
+            "is_neural": self.is_neural,
+            "requires_gpu": self.requires_gpu,
+            "licence": self.licence,
+        }
+
+
+def _fit_length(arr: np.ndarray, n: int) -> np.ndarray:
+    if arr.shape[0] == n:
+        return arr
+    if arr.shape[0] > n:
+        return arr[:n]
+    pad = np.repeat(arr[-1:], n - arr.shape[0], axis=0)
+    return np.concatenate([arr, pad], axis=0)
+
+
+# --------------------------------------------------------------------------- mock
+class MockEncoder(BaseEncoder):
+    """Smooth deterministic pseudo-signals seeded by the media's identity.
+
+    Deliberately uses a non-2.0 s TR (Algonauts' 1.49 s) so tests exercise the
+    resampling path, and plants a mid-video attention dip so anomaly detection
+    always has something to find.
+    """
+
+    name = "mock"
+    tr = 1.49
+    licence = "n/a (synthetic)"
+
+    def encode_segment(self, media: MediaInput, start: float, end: float) -> np.ndarray:
+        key = media.content_hash or f"{media.id}:{media.label}:{media.duration_s:.2f}"
+        seed = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16)
+        rng = np.random.default_rng(seed)
+        t = np.arange(start, end, self.tr)
+        if t.size == 0:
+            t = np.array([start])
+        out = np.zeros((t.size, 7), dtype=np.float32)
+        for j in range(7):
+            freqs = rng.uniform(0.02, 0.12, size=3)
+            phases = rng.uniform(0, 2 * np.pi, size=3)
+            amps = rng.uniform(0.3, 0.9, size=3)
+            out[:, j] = sum(a * np.sin(2 * np.pi * f * t + p) for a, f, p in zip(amps, freqs, phases))
+        # Planted dip: attention networks fall ~45-60 % through the video.
+        dip_c = media.duration_s * rng.uniform(0.45, 0.6)
+        dip = np.exp(-0.5 * ((t - dip_c) / 2.5) ** 2)
+        out[:, YEO7.index("DorsAttn")] -= 2.2 * dip
+        out[:, YEO7.index("SalVentAttn")] -= 1.4 * dip
+        out[:, YEO7.index("Cont")] += 1.8 * dip
+        return out
+
+
+# ---------------------------------------------------------------------- heuristic
+class HeuristicEncoder(BaseEncoder):
+    """CPU stimulus-feature proxy. Interpretable, free, not a neural model."""
+
+    name = "heuristic-cpu"
+    tr = 0.5
+    licence = "MIT (in-house)"
+
+    def __init__(self) -> None:
+        self._cache: dict[str, np.ndarray] = {}
+
+    def _networks(self, media: MediaInput) -> np.ndarray:
+        key = media.content_hash or media.id
+        if key not in self._cache:
+            from media.features import extract_features, features_to_networks
+
+            feats = extract_features(media, step=self.tr)
+            self._cache[key] = features_to_networks(feats, step=self.tr)
+        return self._cache[key]
+
+    def encode_segment(self, media: MediaInput, start: float, end: float) -> np.ndarray:
+        nets = self._networks(media)
+        i0 = int(round(start / self.tr))
+        i1 = max(i0 + 1, int(math.ceil(end / self.tr - 1e-9)))
+        seg = nets[i0:i1]
+        return seg if len(seg) else nets[-1:]
+
+
+# ------------------------------------------------------------------------ neural
+class TribeV2Encoder(BaseEncoder):
+    """Meta TRIBE v2 adapter. Outputs fsaverage5 vertices (20,484).
+
+    Licence CC-BY-NC-4.0: fine for the free non-commercial MVP, NOT for a paid
+    product. API below follows the public README; verify on first GPU run.
+    """
+
+    name = "tribe-v2"
+    space = "fsaverage5"
+    tr = 1.0
+    hemodynamic_lag_s = 5.0
+    requires_gpu = True
+    is_neural = True
+    licence = "CC-BY-NC-4.0 (non-commercial)"
+
+    def __init__(self) -> None:
+        self._model = None
+
+    def _load(self):
+        if self._model is None:
+            from tribev2 import TribeModel  # type: ignore
+
+            self._model = TribeModel.from_pretrained("facebook/tribev2", cache_folder="/tmp/tribev2")
+        return self._model
+
+    def encode(self, media: MediaInput) -> EncoderOutput:
+        # TRIBE v2 does its own internal windowing from an events dataframe, so
+        # we pass the whole (<=90 s, pre-compressed) clip in one call.
+        model = self._load()
+        events = model.get_events_dataframe(video_path=media.video_path)
+        preds, _segments = model.predict(events=events)
+        return EncoderOutput(np.asarray(preds, dtype=np.float32), self.tr, self.space, self.hemodynamic_lag_s)
+
+    def encode_segment(self, media, start, end):  # pragma: no cover - not used
+        raise NotImplementedError
+
+
+class TinyTribeEncoder(BaseEncoder):
+    name = "tiny-tribe"
+    space = "fsaverage5"
+    requires_gpu = True
+    is_neural = True
+    licence = "unknown"
+
+    def encode_segment(self, media, start, end):
+        raise NotImplementedError(
+            "OnePunchMonk/tiny-tribe could not be found on Hugging Face. Provide the "
+            "repo URL + model card so this adapter can be implemented."
+        )
+
+
+class MirageAdapter(BaseEncoder):
+    """EPFL MIRAGE: 1,000 Schaefer parcels, conditioned on one of 4 subjects."""
+
+    name = "mirage"
+    space = "schaefer1000_7net"
+    tr = 1.49
+    hemodynamic_lag_s = 5.0
+    requires_gpu = True
+    is_neural = True
+    licence = "verify before commercial use (paper is CC-BY-NC-SA-4.0)"
+
+    def encode_segment(self, media, start, end):
+        raise NotImplementedError(
+            "MIRAGE needs the frozen Qwen3-Omni-30B backbone (~60-80 GB VRAM); it cannot "
+            "run on ZeroGPU free tier. Implement against epflneuroailab/mirage when a paid "
+            "GPU backend is provisioned."
+        )
+
+
+_REGISTRY: dict[str, type[BaseEncoder]] = {
+    "mock": MockEncoder,
+    "heuristic": HeuristicEncoder,
+    "tribe-v2": TribeV2Encoder,
+    "tiny-tribe": TinyTribeEncoder,
+    "mirage": MirageAdapter,
+}
+_INSTANCES: dict[str, BaseEncoder] = {}
+
+
+def get_encoder(name: str | None = None) -> BaseEncoder:
+    name = name or config.ENCODER_NAME
+    if config.MOCK_INFERENCE:
+        name = "mock"
+    if name not in _REGISTRY:
+        raise ValueError(f"Unknown encoder '{name}'. Options: {sorted(_REGISTRY)}")
+    if name not in _INSTANCES:
+        _INSTANCES[name] = _REGISTRY[name]()
+    return _INSTANCES[name]
