@@ -7,12 +7,13 @@ Engines
 -------
 mock       Deterministic synthetic signals. No media decoding. Tests / CI / sandbox.
 heuristic  CPU proxy built from measurable stimulus features (cuts, motion,
-           loudness, speech rate...). NOT a neural model. Costs zero GPU quota,
-           so it is the default free engine and the automatic fallback when the
-           ZeroGPU daily quota runs out.
+           loudness, speech rate...). NOT a neural model. Deterministic fallback
+           whenever the neural engine is unavailable.
+tiny-tribe Tiny-TRIBE v3 distilled from TRIBE v2 (OnePunchMonk101010/tribev2-distilled).
+           DEFAULT. Runs on the free HF cpu-basic tier; falls back to
+           `heuristic` if weights/backbones fail to load.
 tribe-v2   Meta TRIBE v2 (facebook/tribev2, CC-BY-NC-4.0 -> non-commercial only).
-tiny-tribe Placeholder for the distilled model named in the PRD; the repo could
-           not be located, so it is unimplemented until a link is provided.
+           Too heavy for CPU; needs a GPU backend.
 mirage     EPFL MIRAGE (epfl-neuroai/mirage). Needs the frozen 30B Qwen3-Omni
            backbone (~60-80 GB VRAM) -> paid GPU only. Licence must be verified
            before any commercial use.
@@ -21,6 +22,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
+import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -93,7 +97,7 @@ class BaseEncoder(ABC):
         return EncoderOutput(acts, self.tr, self.space, self.hemodynamic_lag_s)
 
     def encode_batch(self, medias: list[MediaInput]) -> list[EncoderOutput]:
-        """One call for the whole tournament => one ZeroGPU quota hit."""
+        """One call for the whole tournament (models load once, shared baseline)."""
         return [self.encode(m) for m in medias]
 
     def describe(self) -> dict:
@@ -217,17 +221,73 @@ class TribeV2Encoder(BaseEncoder):
 
 
 class TinyTribeEncoder(BaseEncoder):
-    name = "tiny-tribe"
-    space = "fsaverage5"
-    requires_gpu = True
-    is_neural = True
-    licence = "unknown"
+    """Tiny-TRIBE v3 (OnePunchMonk101010/tribev2-distilled) on CPU.
 
-    def encode_segment(self, media, start, end):
-        raise NotImplementedError(
-            "OnePunchMonk/tiny-tribe could not be found on Hugging Face. Provide the "
-            "repo URL + model card so this adapter can be implemented."
-        )
+    Distilled from TRIBE v2: Whisper-tiny + MobileViT-S features -> ~14M-param
+    MoE transformer. Runs on HF free cpu-basic (2 vCPU / 16 GB) with
+    torch.set_num_threads(2). Loads lazily; a failed load is remembered and
+    retried after NEUROCUT_RETRY_LOAD_S, and callers fall back to `heuristic`.
+    """
+
+    name = "tiny-tribe"
+    space = "fsaverage5_chunk400"
+    tr = 1.0
+    # TRIBE-family outputs already include the hemodynamic response; the
+    # teacher was run on isolated 5 s clips, so no extra shift by default.
+    hemodynamic_lag_s = float(os.getenv("NEUROCUT_TINY_TRIBE_LAG_S", "0"))
+    requires_gpu = False
+    is_neural = True
+    licence = "unknown (repo has no LICENSE file) - non-commercial use until clarified"
+
+    def __init__(self) -> None:
+        self._runtime = None
+        self._error: str | None = None
+        self._failed_at = 0.0
+        self._lock = threading.Lock()
+
+    @property
+    def status(self) -> str:
+        if self._runtime is not None:
+            return "ready"
+        return "failed" if self._error else "not_loaded"
+
+    def load(self):
+        """Load (or return) the runtime. Raises TinyTribeLoadError on failure."""
+        from models.tiny_tribe_runtime import TinyTribeLoadError, TinyTribeRuntime
+
+        with self._lock:
+            if self._runtime is not None:
+                return self._runtime
+            retry_s = float(os.getenv("NEUROCUT_RETRY_LOAD_S", "600"))
+            if self._error and time.time() - self._failed_at < retry_s:
+                raise TinyTribeLoadError(self._error)
+            try:
+                self._runtime = TinyTribeRuntime()
+                self._error = None
+                self.space = _vertex_space(self._runtime.n_vertices)
+                return self._runtime
+            except Exception as exc:  # noqa: BLE001
+                self._error = str(exc)[:300]
+                self._failed_at = time.time()
+                raise TinyTribeLoadError(self._error) from exc
+
+    def encode(self, media: MediaInput) -> EncoderOutput:
+        from media.features import read_wav_mono
+
+        rt = self.load()
+        audio = read_wav_mono(media.audio_path)[0] if media.audio_path else None
+        _times, acts = rt.predict(media.video_path, audio, media.duration_s)
+        return EncoderOutput(acts, self.tr, _vertex_space(acts.shape[1]), self.hemodynamic_lag_s)
+
+    def encode_segment(self, media, start, end):  # pragma: no cover - encode() windows itself
+        raise NotImplementedError
+
+    def describe(self) -> dict:
+        return {**super().describe(), "status": self.status, "load_error": self._error}
+
+
+def _vertex_space(n: int) -> str:
+    return "fsaverage5" if n == 20484 else f"fsaverage5_chunk{n}"
 
 
 class MirageAdapter(BaseEncoder):

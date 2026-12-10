@@ -1,7 +1,7 @@
 """CPU media compression (PRD §4): 480p, 15 fps, 16 kHz mono, <= 90 s.
 
-Runs on the Space's free CPU *before* any GPU call so the GPU window is spent
-only on inference.
+Shrinks the input before inference so CPU encoding stays fast on the free
+cpu-basic Space.
 """
 from __future__ import annotations
 

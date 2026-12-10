@@ -1,6 +1,6 @@
 """Word-level timestamps via faster-whisper (tiny, CPU int8).
 
-Runs on CPU so it never spends ZeroGPU quota. Under MOCK_INFERENCE, or when
+Runs on CPU. Under MOCK_INFERENCE, or when
 faster-whisper is not installed, it returns [] and the pipeline still works
 (metrics just lose transcript context).
 """

@@ -1,11 +1,13 @@
 # Gradio itself is provided by the Space (sdk_version in README.md).
-spaces==0.53.0
+# Free cpu-basic hardware: CPU-only torch wheels (no CUDA download).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0
+transformers==5.27.0
+scipy==1.16.3
+huggingface_hub>=0.30
 numpy==2.2.6
 pillow==11.3.0
 edge-tts==7.4.2
 faster-whisper==1.2.1
 nibabel==5.3.2
 nilearn==0.12.1
-# --- Neural engines (enable when NEUROCUT_ENCODER=tribe-v2) ---
-# torch==2.8.0
-# tribev2 @ git+https://github.com/facebookresearch/tribev2

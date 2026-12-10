@@ -48,11 +48,25 @@ def test_resample_to_2s_grid_and_lag_correction():
 
 def test_parcel_aggregation_by_label_index(monkeypatch):
     idx = np.array([0, 0, 1, 2, 3, 4, 5, 6, -1])
+    am.network_weights.cache_clear()
     monkeypatch.setattr(am, "network_index", lambda space: idx)
     acts = np.ones((4, 9), dtype=np.float32)
     acts[:, 1] = 3.0  # Visual = mean(1, 3) = 2
     times, nets = am.to_network_timeseries(EncoderOutput(acts, 2.0, "schaefer1000_7net"))
     assert nets.shape == (4, 7) and nets[0, 0] == pytest.approx(2.0)
+
+
+def test_chunk_weights_match_tiny_tribe_parcellation():
+    # 20484 // 400 = 51 consecutive vertices per chunk; trailing 84 dropped.
+    labels = np.full(20484, -1)
+    labels[:51] = YEO7.index("Visual")
+    labels[51:76] = YEO7.index("Default")
+    labels[76:102] = YEO7.index("Cont")
+    w = am.chunk_weights(labels, 400)
+    assert w.shape == (400, 7)
+    assert w[0, YEO7.index("Visual")] == 1.0
+    assert w[1, YEO7.index("Default")] == pytest.approx(25 / 51)
+    assert w[2].sum() == 0  # all medial wall
 
 
 def test_schaefer_label_parsing():
@@ -93,7 +107,7 @@ def test_tournament_ranking_is_relative():
         return enc.encode_batch(ms)
 
     res = pipeline.analyze(medias, enc, "tournament", encode_fn=one_shot)
-    assert calls == [3]  # whole tournament = one (GPU) call
+    assert calls == [3]  # whole tournament = one batched encode call
     ranks = res["ranking"]
     assert [r["rank"] for r in ranks] == [1, 2, 3]
     assert sum(r["lift"] for r in ranks) == pytest.approx(0, abs=0.2)

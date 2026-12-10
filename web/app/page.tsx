@@ -4,7 +4,7 @@ import ScriptPrevisTab from "@/components/ScriptPrevisTab";
 import TournamentView from "@/components/TournamentView";
 import TimelinePlayer, { type SeekRequest } from "@/components/TimelinePlayer";
 import FixerPanel from "@/components/FixerPanel";
-import { DAILY_GPU_RUNS, HF_SPACE, analyzeSingle, analyzeTournament, checkVideo, gpuRunsToday } from "@/lib/hfClient";
+import { HF_SPACE, analyzeSingle, analyzeTournament, checkVideo } from "@/lib/hfClient";
 import { SAMPLE_SINGLE, SAMPLE_TOURNAMENT } from "@/lib/sampleData";
 import type { AnalysisResult } from "@/lib/types";
 
@@ -16,14 +16,13 @@ const TABS: { id: Tab; step: string; label: string; blurb: string }[] = [
 ];
 
 function EngineBanner({ result, demo }: { result: AnalysisResult | null; demo: boolean }) {
-  const [runs, setRuns] = useState(0);
-  useEffect(() => setRuns(gpuRunsToday()), [result]);
   const msgs: string[] = [];
-  if (demo) msgs.push("Demo Mode: pre-computed results, no uploads, no GPU used.");
+  if (demo) msgs.push("Demo Mode: pre-computed results, no uploads, nothing sent to the server.");
   if (result?.engine.degraded) msgs.push(result.engine.note);
   if (result && !result.engine.is_neural)
     msgs.push(`Engine: ${result.engine.name}. A fast stimulus-feature proxy, not a neural brain model. Treat scores as directional.`);
-  if (!demo && runs > 0) msgs.push(`${runs}/${DAILY_GPU_RUNS} free GPU analyses used today on this browser.`);
+  if (result && result.engine.is_neural)
+    msgs.push(`Engine: ${result.engine.name}, a distilled brain-encoding model predicting average viewer responses.`);
   if (!msgs.length) return null;
   return (
     <div className="rounded-lg border border-[#d28e05]/40 bg-[#d28e05]/10 px-4 py-2 text-xs text-[#f2c66d]">
@@ -100,7 +99,7 @@ export default function Home() {
         </div>
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={demo} onChange={(e) => setDemo(e.target.checked)} disabled={!HF_SPACE} />
-          Zero-GPU Demo Mode
+          Demo Mode
         </label>
       </header>
 
@@ -162,7 +161,7 @@ export default function Home() {
               </div>
               <p className="text-xs muted">
                 Videos upload straight to the analysis server (never through our API) and are compressed to 480p / 15 fps / 90 s.
-                A whole tournament uses one GPU run. Results are cached in this browser.
+                A whole tournament is analysed in one request. Results are cached in this browser.
               </p>
               {warn.map((w) => (
                 <p key={w} className="text-xs text-[#f2c66d]">{w}</p>

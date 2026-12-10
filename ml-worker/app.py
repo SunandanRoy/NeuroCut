@@ -1,21 +1,21 @@
-"""NeuroCut ML worker — Gradio UI + API on Hugging Face Spaces (ZeroGPU).
+"""NeuroCut ML worker — Gradio UI + API on Hugging Face Spaces (free cpu-basic).
 
 API endpoints (called from the browser with @gradio/client):
-  /analyze_single      (video)                       -> result JSON
+  /analyze_single      (video)                             -> result JSON
   /analyze_tournament  (video_a, video_b, video_c, labels) -> result JSON
-  /simulate_script     (script, voice)               -> (result JSON, previs MP4)
+  /simulate_script     (script, voice)                     -> (result JSON, previs MP4)
+  /engine_info         ()                                  -> engine status
 
-Quota rules (PRD §4):
-  * Nothing touches the GPU on page load.
-  * CPU work (ffmpeg, whisper, previs) happens *outside* the GPU window.
-  * A tournament is ONE @spaces.GPU call.
-  * If the daily ZeroGPU quota is exhausted, we transparently fall back to the
-    CPU heuristic engine and mark the result `engine.degraded = true`.
+Runs entirely on CPU (2 vCPU / 16 GB): no @spaces.GPU, no ZeroGPU quota.
+The neural engine (Tiny-TRIBE) warms up in a background thread at start-up.
+If its weights or backbones fail to load, or inference raises, the request is
+scored with the deterministic `heuristic` engine and marked
+`engine.degraded = true` with the reason in `engine.note`.
 """
 from __future__ import annotations
 
-import json
 import logging
+import threading
 
 import gradio as gr
 
@@ -23,46 +23,28 @@ import config
 import pipeline
 from media.preprocessor import MediaError
 from media.script_previs import ScriptError
-from models.encoder_adapter import MediaInput, get_encoder
+from models.encoder_adapter import get_encoder
 
+logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("neurocut")
-
-try:  # Only present on HF Spaces.
-    import spaces
-
-    gpu = spaces.GPU
-except ImportError:  # local / CI
-    def gpu(*_args, **_kwargs):
-        return lambda fn: fn
 
 ENCODER = get_encoder()
 
 
-@gpu(duration=config.GPU_DURATION_S)  # standard "large" GPU, never xlarge
-def _gpu_encode_batch(medias: list[MediaInput]):
-    return ENCODER.encode_batch(medias)
-
-
-def _is_quota_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return "quota" in msg or "zerogpu" in msg or "gpu task aborted" in msg
+def _warm_up() -> None:
+    load = getattr(ENCODER, "load", None)
+    if load is None:
+        return
+    try:
+        load()
+        log.info("Neural engine %s ready", ENCODER.name)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Neural engine %s unavailable, using %s fallback: %s",
+                    ENCODER.name, config.FALLBACK_ENCODER, exc)
 
 
 def _run(fn, **kwargs):
-    """Run a pipeline function on the configured engine, falling back to CPU."""
-    if not ENCODER.requires_gpu:
-        return fn(encoder=ENCODER, **kwargs)
-    try:
-        return fn(encoder=ENCODER, encode_fn=_gpu_encode_batch, **kwargs)
-    except Exception as exc:  # noqa: BLE001
-        if not _is_quota_error(exc):
-            raise
-        log.warning("GPU quota exhausted, falling back to heuristic engine: %s", exc)
-        result = fn(encoder=get_encoder("heuristic"), **kwargs)
-        payload = result[0] if isinstance(result, tuple) else result
-        payload["engine"]["degraded"] = True
-        payload["engine"]["note"] = "Daily GPU quota reached - scored with the CPU heuristic engine."
-        return result
+    return pipeline.run_with_fallback(fn, ENCODER, **kwargs)
 
 
 def _fail(exc: Exception):
@@ -98,9 +80,9 @@ def simulate_script(script: str, voice: str = config.DEFAULT_TTS_VOICE):
 
 
 def engine_info() -> dict:
-    """Cheap CPU-only endpoint the web app can poll; never touches the GPU."""
-    return {**ENCODER.describe(), "max_duration_s": config.MAX_DURATION_S,
-            "max_script_words": config.MAX_SCRIPT_WORDS}
+    """Cheap status endpoint the web app can poll (no inference)."""
+    return {**ENCODER.describe(), "fallback": config.FALLBACK_ENCODER,
+            "max_duration_s": config.MAX_DURATION_S, "max_script_words": config.MAX_SCRIPT_WORDS}
 
 
 VOICES = ["en-US-AriaNeural", "en-US-GuyNeural", "en-GB-SoniaNeural", "en-IN-NeerjaNeural", "en-AU-NatashaNeural"]
@@ -109,7 +91,7 @@ VIDEO_TYPES = [".mp4", ".mov", ".webm", ".mkv", ".m4v"]
 with gr.Blocks(title="NeuroCut ML Worker") as demo:
     gr.Markdown(
         "# NeuroCut ML worker\n"
-        f"Engine: **{ENCODER.name}** · max {int(config.MAX_DURATION_S)} s per clip. "
+        f"Engine: **{ENCODER.name}** (CPU, falls back to {config.FALLBACK_ENCODER}) · max {int(config.MAX_DURATION_S)} s per clip. "
         "This Space is the inference backend; use the NeuroCut web app for the full experience."
     )
     with gr.Tab("Single video"):
@@ -137,6 +119,7 @@ with gr.Blocks(title="NeuroCut ML Worker") as demo:
     info_btn.click(engine_info, None, info_out, api_name="engine_info")
 
 demo.queue(default_concurrency_limit=1, max_size=16)
+threading.Thread(target=_warm_up, name="engine-warm-up", daemon=True).start()
 
 if __name__ == "__main__":
     demo.launch()

@@ -45,13 +45,16 @@ _CBIG = (
 
 
 # ----------------------------------------------------------------- atlas labels
+FSAVERAGE5_N = 20484  # 10,242 per hemisphere, lh then rh (TRIBE v2 order)
+
+
 @functools.lru_cache(maxsize=4)
 def network_index(space: str) -> np.ndarray:
-    """Return an int array mapping each column of `space` to a YEO7 index (-1 = medial wall)."""
+    """One YEO7 index per column (-1 = medial wall) for hard-labelled spaces."""
     if space == "yeo7":
         return np.arange(7)
     if space == "schaefer1000_7net":
-        from nilearn import datasets  # lazy: only on the GPU Space
+        from nilearn import datasets  # lazy: only where the atlas is needed
 
         atlas = datasets.fetch_atlas_schaefer_2018(n_rois=1000, yeo_networks=7)
         labels = [lb.decode() if isinstance(lb, bytes) else str(lb) for lb in atlas.labels]
@@ -75,6 +78,38 @@ def network_index(space: str) -> np.ndarray:
     raise ValueError(f"Unknown activation space '{space}'")
 
 
+def chunk_weights(vertex_labels: np.ndarray, n_chunks: int) -> np.ndarray:
+    """(n_chunks, 7) soft membership for Tiny-TRIBE's "parcels".
+
+    Tiny-TRIBE's 400 outputs are not atlas parcels: training averaged
+    `chunk = 20484 // n` *consecutive* fsaverage5 vertices (trailing vertices
+    dropped). Consecutive vertex ids are not guaranteed to be spatially
+    contiguous, so each chunk is assigned to networks in proportion to the
+    Yeo labels of the vertices it covers, instead of a hard majority vote.
+    """
+    chunk = vertex_labels.size // n_chunks
+    w = np.zeros((n_chunks, 7))
+    for i in range(n_chunks):
+        lab = vertex_labels[i * chunk:(i + 1) * chunk]
+        lab = lab[lab >= 0]
+        if lab.size:
+            w[i] = np.bincount(lab, minlength=7)[:7] / lab.size
+    return w
+
+
+@functools.lru_cache(maxsize=8)
+def network_weights(space: str) -> np.ndarray:
+    """(P, 7) column -> network membership weights for any activation space."""
+    m = re.fullmatch(r"fsaverage5_chunk(\d+)", space)
+    if m:
+        return chunk_weights(network_index("fsaverage5"), int(m.group(1)))
+    idx = network_index(space)
+    w = np.zeros((idx.size, 7))
+    valid = idx >= 0
+    w[np.flatnonzero(valid), idx[valid]] = 1.0
+    return w
+
+
 def _label_to_net(label: str) -> int:
     m = re.search(r"7Networks_[LR]H_([A-Za-z]+)", label)
     if not m or m.group(1) not in _SCHAEFER_TOKEN:
@@ -89,10 +124,10 @@ def to_network_timeseries(out: EncoderOutput) -> tuple[np.ndarray, np.ndarray]:
     if out.space == "yeo7":
         nets = acts[:, :7]
     else:
-        idx = network_index(out.space)
-        if idx.size != acts.shape[1]:
-            raise ValueError(f"{out.space}: expected {idx.size} columns, got {acts.shape[1]}")
-        nets = np.stack([acts[:, idx == k].mean(axis=1) for k in range(7)], axis=1)
+        w = network_weights(out.space)
+        if w.shape[0] != acts.shape[1]:
+            raise ValueError(f"{out.space}: expected {w.shape[0]} columns, got {acts.shape[1]}")
+        nets = (acts @ w) / np.maximum(w.sum(axis=0), 1e-9)  # weighted mean per network
     times = np.arange(nets.shape[0]) * out.tr - out.hemodynamic_lag_s
     return times, nets
 

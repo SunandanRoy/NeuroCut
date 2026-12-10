@@ -1,7 +1,6 @@
 """Orchestration shared by app.py, tests and scripts. No Gradio imports here.
 
-`encode_fn` is injected so app.py can wrap it in @spaces.GPU while tests and
-the CPU engines call it directly.
+`encode_fn` lets callers (tests) intercept the single batched encode call.
 """
 from __future__ import annotations
 
@@ -12,6 +11,7 @@ import numpy as np
 
 import config
 from media.preprocessor import MediaError, preprocess
+from media.script_previs import ScriptError
 from media.transcriber import transcribe
 from models import atlas_mapper as am
 from models.encoder_adapter import BaseEncoder, EncoderOutput, MediaInput, get_encoder
@@ -94,3 +94,31 @@ def analyze_script(script: str, voice: str | None = None, encoder: BaseEncoder |
     result = analyze([media], encoder or get_encoder(), "script", encode_fn,
                      [{"tts_engine": pv.tts_engine}])
     return result, pv.video_path
+
+
+FALLBACK_NOTE = "Neural model unavailable right now - scored with the feature-based CPU engine instead."
+
+
+def run_with_fallback(fn: Callable, encoder: BaseEncoder, fallback: str = config.FALLBACK_ENCODER,
+                      **kwargs):
+    """Run `fn` on `encoder`; on any engine failure rerun on the fallback engine.
+
+    User errors (bad media / script) are re-raised untouched. The fallback
+    result carries engine.degraded = true and an explanatory note.
+    """
+    try:
+        return fn(encoder=encoder, **kwargs)
+    except (MediaError, ScriptError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if encoder.name == get_encoder(fallback).name:
+            raise
+        import logging
+
+        logging.getLogger("neurocut").warning("%s failed (%s); using %s", encoder.name, exc, fallback)
+        result = fn(encoder=get_encoder(fallback), **kwargs)
+        payload = result[0] if isinstance(result, tuple) else result
+        payload["engine"]["degraded"] = True
+        payload["engine"]["note"] = FALLBACK_NOTE
+        payload["engine"]["requested"] = encoder.name
+        return result

@@ -1,0 +1,315 @@
+"""CPU runtime for Tiny-TRIBE v3 (OnePunchMonk101010/tribev2-distilled).
+
+Only `models/encoder_adapter.py` imports this module.
+
+What the released model expects (mirrors tiny_tribe/extract_features_v3.py):
+  * one clip -> T=5 timesteps
+  * video: 5 frames sampled uniformly across the clip, RGB, resized to 256x256,
+    then MobileViTImageProcessor -> MobileViT-S `pooler_output` (640-d)
+  * audio: 16 kHz mono clip -> WhisperFeatureExtractor (pads to 30 s) ->
+    Whisper-tiny encoder `last_hidden_state` (1500x384), linearly
+    interpolated to 5 steps (padding included, exactly as in training)
+  * text: zeros (the model was trained with zero text features)
+  * all features round-tripped through float16, as they were stored
+  * subject_id 0
+  * output: (B, n_vertices, 5). n_vertices is read from the checkpoint; the
+    400-"parcel" release is the mean of 51 *consecutive* fsaverage5 vertices
+    (see `atlas_mapper` space "fsaverage5_chunk<N>").
+
+Clip length is not stated in the repo. The teacher (TRIBE v2) emits ~1 step/s
+and each training clip has 5 steps, so we feed 5 s clips => 1 s per step.
+"""
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import io
+import os
+import pickle
+import subprocess
+import types
+import urllib.request
+
+import numpy as np
+
+REPO_ID = os.getenv("NEUROCUT_TINY_TRIBE_REPO", "OnePunchMonk101010/tribev2-distilled")
+CKPT_FILE = os.getenv("NEUROCUT_TINY_TRIBE_CKPT", "checkpoints/best-epoch=052-val/pearson_r=0.7278.ckpt")
+CODE_URL = os.getenv(
+    "NEUROCUT_TINY_TRIBE_CODE_URL",
+    "https://raw.githubusercontent.com/OnePunchMonk/tiny-tribe/main/tiny_tribe/v3_model.py",
+)
+TORCH_THREADS = int(os.getenv("NEUROCUT_TORCH_THREADS", "2"))
+CACHE_DIR = os.path.expanduser(os.getenv("NEUROCUT_CACHE_DIR", "~/.cache/neurocut"))
+
+CLIP_S = 5.0
+TARGET_T = 5
+SR = 16_000
+FRAME = 256
+TEXT_DIM = 384
+
+
+class TinyTribeLoadError(RuntimeError):
+    """Weights / code / backbones could not be loaded."""
+
+
+# ----------------------------------------------------------- safe unpickling
+_SAFE_BUILTINS = {"set", "frozenset", "slice", "complex", "int", "float", "bool", "str",
+                  "bytes", "bytearray", "list", "dict", "tuple", "range"}
+
+
+class _Stub(dict):
+    """Stand-in for any non-whitelisted class in the checkpoint (e.g. Lightning's
+    AttributeDict, optimizer/scheduler objects). Never executes their code."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+
+    def __setstate__(self, state):
+        if isinstance(state, dict):
+            self.update(state)
+
+    def __call__(self, *args, **kwargs):
+        return _Stub()
+
+
+def _stub_factory(*args, **kwargs):
+    return _Stub()
+
+
+class _SafeUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module == "builtins" and name in _SAFE_BUILTINS:
+            return super().find_class(module, name)
+        if module == "collections" and name in {"OrderedDict", "defaultdict"}:
+            return super().find_class(module, name)
+        if module == "copyreg" and name in {"_reconstructor", "__newobj__"}:
+            if name == "_reconstructor":
+                return lambda cls, base, state: cls() if cls is _Stub else base.__new__(cls)
+            return lambda cls, *a: _Stub() if cls is _Stub else cls.__new__(cls, *a)
+        if module == "torch._utils" and name.startswith("_rebuild"):
+            return super().find_class(module, name)
+        if module == "torch" and (name.endswith("Storage") or name in {"Size", "device", "dtype"}
+                                   or name in {"float32", "float16", "bfloat16", "int64", "long"}):
+            return super().find_class(module, name)
+        if module == "torch.storage" and name in {"UntypedStorage", "TypedStorage", "_load_from_bytes"}:
+            return super().find_class(module, name)
+        if module in {"numpy.core.multiarray", "numpy._core.multiarray"} and name in {"scalar", "_reconstruct"}:
+            return super().find_class(module, name)
+        if module == "numpy" and name in {"dtype", "ndarray"}:
+            return super().find_class(module, name)
+        if module.startswith("numpy.dtypes"):
+            return super().find_class(module, name)
+        return _Stub if name[:1].isupper() else _stub_factory
+
+
+def _safe_pickle_module() -> types.ModuleType:
+    mod = types.ModuleType("neurocut_safe_pickle")
+    mod.__dict__.update({k: getattr(pickle, k) for k in dir(pickle) if not k.startswith("__")})
+    mod.Unpickler = _SafeUnpickler
+    mod.load = lambda f, **kw: _SafeUnpickler(f, **kw).load()
+    mod.loads = lambda b, **kw: _SafeUnpickler(io.BytesIO(b), **kw).load()
+    return mod
+
+
+def load_checkpoint(path: str) -> dict:
+    """Load a (Lightning) checkpoint on CPU without executing foreign code."""
+    import torch
+
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:  # noqa: BLE001 - hparams usually hold non-tensor classes
+        return torch.load(path, map_location="cpu", weights_only=False, pickle_module=_safe_pickle_module())
+
+
+# ------------------------------------------------------- architecture rebuild
+def student_state_dict(ckpt: dict) -> dict:
+    sd = ckpt.get("state_dict", ckpt)
+    inner = {k[len("model."):]: v for k, v in sd.items() if k.startswith("model.")}
+    return inner or dict(sd)
+
+
+def infer_kwargs(model_cls, sd: dict, hparams: dict) -> dict:
+    """Constructor kwargs from tensor shapes (authoritative) + saved hparams."""
+    params = set(inspect.signature(model_cls.__init__).parameters) - {"self"}
+    kw = {k: v for k, v in dict(hparams or {}).items() if k in params and isinstance(v, (int, float))}
+    if "n_parcels" in (hparams or {}) and "n_vertices" in params:
+        kw.setdefault("n_vertices", int(hparams["n_parcels"]))
+
+    def shape(key):
+        return tuple(sd[key].shape) if key in sd else None
+
+    if s := shape("vertex_proj.weight"):
+        kw["n_vertices"], kw["hidden_dim"] = s
+    if s := shape("film.gamma.weight"):
+        kw["n_subjects"] = s[0]
+    if s := shape("text_time_embed.weight"):
+        kw["max_seq_len"] = s[0]
+    if s := shape("text_proj.net.1.weight"):
+        kw["proj_inter"], kw["text_dim"] = s
+    if s := shape("audio_proj.net.1.weight"):
+        kw["audio_dim"] = s[1]
+    if s := shape("video_proj.net.1.weight"):
+        kw["video_dim"] = s[1]
+    layers = {int(k.split(".")[1]) for k in sd if k.startswith("layers.")}
+    if layers:
+        kw["num_layers"] = max(layers) + 1
+    w1 = next((v for k, v in sd.items() if k.startswith("layers.0.") and k.endswith(".w1")), None)
+    if w1 is not None and w1.dim() == 3:
+        kw["num_experts"] = int(w1.shape[0])
+        kw["ff_mult"] = max(1, int(w1.shape[2]) // int(w1.shape[1]))
+    # Not recoverable from shapes: fall back to the Lightning trainer defaults.
+    kw.setdefault("num_heads", 4)
+    kw.setdefault("top_k", 2)
+    return {k: v for k, v in kw.items() if k in params}
+
+
+# ------------------------------------------------------------- frame / audio
+def sample_frames(video_path: str, duration: float) -> tuple[np.ndarray, float]:
+    """All frames at 5 fps (5 per clip), RGB, 256x256 -> (N, 256, 256, 3) uint8."""
+    fps = TARGET_T / CLIP_S
+    cmd = ["ffmpeg", "-v", "error", "-i", video_path, "-t", f"{duration:.3f}",
+           "-vf", f"fps={fps},scale={FRAME}:{FRAME}:flags=bilinear,format=rgb24",
+           "-f", "rawvideo", "-"]
+    raw = subprocess.run(cmd, check=True, capture_output=True).stdout
+    n = len(raw) // (FRAME * FRAME * 3)
+    return np.frombuffer(raw[: n * FRAME * FRAME * 3], np.uint8).reshape(n, FRAME, FRAME, 3), fps
+
+
+def clip_windows(duration: float) -> list[tuple[float, float]]:
+    """5 s windows; the last one is right-aligned so every clip is a full 5 s."""
+    if duration <= CLIP_S:
+        return [(0.0, duration)]
+    starts = list(np.arange(0.0, duration - CLIP_S + 1e-6, CLIP_S))
+    if starts[-1] + CLIP_S < duration - 1e-6:
+        starts.append(duration - CLIP_S)
+    return [(float(s), float(s) + CLIP_S) for s in starts]
+
+
+# --------------------------------------------------------------------- runtime
+class TinyTribeRuntime:
+    def __init__(self, model_code_path: str | None = None, ckpt_path: str | None = None,
+                 backbones: tuple | None = None) -> None:
+        import torch
+
+        torch.set_num_threads(TORCH_THREADS)
+        self.torch = torch
+        try:
+            v3 = self._import_model_code(model_code_path)
+            ckpt = load_checkpoint(ckpt_path or self._download_ckpt())
+            sd = student_state_dict(ckpt)
+            hp = ckpt.get("hyper_parameters", {}) if isinstance(ckpt, dict) else {}
+            kwargs = infer_kwargs(v3.TinyTribeV3, sd, hp)
+            model = v3.TinyTribeV3(**kwargs)
+            result = model.load_state_dict(sd, strict=False)
+            if result.missing_keys:
+                raise TinyTribeLoadError(f"checkpoint is missing {len(result.missing_keys)} weights, "
+                                         f"e.g. {result.missing_keys[:3]}")
+            self.model = model.eval()
+            self.n_vertices = int(kwargs["n_vertices"])
+            self.kwargs = kwargs
+            self.backbones = backbones or self._load_backbones()
+        except TinyTribeLoadError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise TinyTribeLoadError(f"{type(exc).__name__}: {exc}") from exc
+
+    # --- loading -------------------------------------------------------------
+    @staticmethod
+    def _import_model_code(path: str | None):
+        if path is None:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            path = os.path.join(CACHE_DIR, "tiny_tribe_v3_model.py")
+            if not os.path.exists(path):
+                urllib.request.urlretrieve(CODE_URL, path)
+        spec = importlib.util.spec_from_file_location("tiny_tribe_v3_model", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _download_ckpt() -> str:
+        from huggingface_hub import HfApi, hf_hub_download
+
+        try:
+            return hf_hub_download(REPO_ID, CKPT_FILE)
+        except Exception:  # noqa: BLE001 - filename moved: pick best-scoring .ckpt
+            files = [f for f in HfApi().list_repo_files(REPO_ID) if f.endswith((".ckpt", ".pt", ".pth"))]
+            if not files:
+                raise
+            return hf_hub_download(REPO_ID, sorted(files)[-1])
+
+    @staticmethod
+    def _load_backbones():
+        from transformers import (MobileViTImageProcessor, MobileViTModel, WhisperFeatureExtractor,
+                                  WhisperModel)
+
+        proc = MobileViTImageProcessor.from_pretrained("apple/mobilevit-small")
+        vit = MobileViTModel.from_pretrained("apple/mobilevit-small").eval()
+        fe = WhisperFeatureExtractor.from_pretrained("openai/whisper-tiny")
+        enc = WhisperModel.from_pretrained("openai/whisper-tiny").encoder.eval()
+        return proc, vit, fe, enc
+
+    # --- features ------------------------------------------------------------
+    def video_features(self, frames: np.ndarray) -> "np.ndarray":
+        proc, vit, _, _ = self.backbones
+        out = []
+        with self.torch.no_grad():
+            for i in range(0, len(frames), 16):
+                px = proc(images=list(frames[i:i + 16]), return_tensors="pt")["pixel_values"]
+                out.append(vit(pixel_values=px).pooler_output)
+        return self.torch.cat(out).numpy()
+
+    def audio_features(self, clips: list[np.ndarray]) -> "np.ndarray":
+        _, _, fe, enc = self.backbones
+        F = self.torch.nn.functional
+        feats = []
+        with self.torch.no_grad():
+            for i in range(0, len(clips), 6):
+                mel = fe(clips[i:i + 6], sampling_rate=SR, return_tensors="pt")["input_features"]
+                hidden = enc(mel).last_hidden_state  # (b, 1500, 384)
+                feats.append(F.interpolate(hidden.transpose(1, 2), size=TARGET_T, mode="linear",
+                                           align_corners=False).transpose(1, 2))
+        return self.torch.cat(feats).numpy()
+
+    # --- inference -----------------------------------------------------------
+    def predict(self, video_path: str | None, audio: np.ndarray | None, duration: float) -> tuple[np.ndarray, np.ndarray]:
+        """Return (times_s, activations (T, n_vertices)) on a 1 s grid."""
+        torch = self.torch
+        windows = clip_windows(duration)
+        B = len(windows)
+
+        if video_path:
+            frames, fps = sample_frames(video_path, duration)
+            vid_idx = [[min(len(frames) - 1, int(round((s + k * (e - s) / TARGET_T) * fps)))
+                        for k in range(TARGET_T)] for s, e in windows]
+            vf = self.video_features(frames)[np.array(vid_idx)]          # (B, 5, 640)
+        else:
+            vf = np.zeros((B, TARGET_T, 640), np.float32)
+
+        if audio is not None and audio.size:
+            clips = [audio[int(s * SR):int(e * SR)].astype(np.float32) for s, e in windows]
+            af = self.audio_features(clips)                              # (B, 5, 384)
+        else:
+            af = np.zeros((B, TARGET_T, 384), np.float32)
+
+        half = lambda x: torch.from_numpy(np.ascontiguousarray(x)).half().float()  # noqa: E731
+        with torch.no_grad():
+            pred = self.model(half(np.zeros((B, TARGET_T, TEXT_DIM), np.float32)), half(af), half(vf),
+                              torch.zeros(B, dtype=torch.long))["prediction"]  # (B, n_v, 5)
+        pred = pred.transpose(1, 2).numpy()                               # (B, 5, n_v)
+
+        # Stitch windows: average where the right-aligned last window overlaps.
+        step_t = np.array([[s + (k + 0.5) * (e - s) / TARGET_T for k in range(TARGET_T)] for s, e in windows])
+        grid = np.arange(0.0, max(duration, 1.0), 1.0) + 0.5
+        acc = np.zeros((grid.size, pred.shape[2]))
+        cnt = np.zeros(grid.size)
+        for b in range(B):
+            for k in range(TARGET_T):
+                g = min(grid.size - 1, int(step_t[b, k]))
+                acc[g] += pred[b, k]
+                cnt[g] += 1
+        filled = cnt > 0
+        acts = np.empty_like(acc)
+        for j in range(acc.shape[1]):  # interpolate any empty seconds (short clips)
+            acts[:, j] = np.interp(grid, grid[filled], acc[filled, j] / cnt[filled])
+        return grid - 0.5, acts.astype(np.float32)

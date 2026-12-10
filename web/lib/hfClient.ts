@@ -4,14 +4,12 @@ import { Client, handle_file } from "@gradio/client";
 import type { AnalysisResult } from "./types";
 
 export const HF_SPACE = process.env.NEXT_PUBLIC_HF_SPACE ?? "";
-export const DAILY_GPU_RUNS = Number(process.env.NEXT_PUBLIC_DAILY_GPU_RUNS ?? 4);
 export const MAX_DURATION_S = 90;
 export const MAX_FILE_MB = 500;
 
 const CACHE_PREFIX = "neurocut:v1:";
 const CACHE_INDEX = `${CACHE_PREFIX}index`;
 const CACHE_MAX = 15;
-const QUOTA_KEY = "neurocut:gpu-runs";
 
 let clientPromise: Promise<Client> | null = null;
 function client(): Promise<Client> {
@@ -47,23 +45,6 @@ function cacheSet(key: string, value: AnalysisResult) {
   } catch {
     /* storage full or disabled: caching is best-effort */
   }
-}
-
-// -------------------------------------------------------------------- quota
-const today = () => new Date().toISOString().slice(0, 10);
-
-export function gpuRunsToday(): number {
-  try {
-    const q = JSON.parse(localStorage.getItem(QUOTA_KEY) ?? "{}");
-    return q.day === today() ? Number(q.runs) || 0 : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function recordRun(result: AnalysisResult) {
-  if (!result.engine.requires_gpu || result.engine.degraded) return;
-  localStorage.setItem(QUOTA_KEY, JSON.stringify({ day: today(), runs: gpuRunsToday() + 1 }));
 }
 
 // -------------------------------------------------------------- validation
@@ -104,7 +85,7 @@ async function run(endpoint: string, payload: Record<string, unknown>, onStatus?
       const s = ev as { stage?: string; position?: number; message?: string };
       if (s.stage === "error") throw new Error(s.message || "Analysis failed.");
       if (s.position != null && s.position > 0) onStatus?.(`In queue (position ${s.position})…`);
-      else if (s.stage === "pending") onStatus?.("Analysing (compressing → transcribing → encoding)…");
+      else if (s.stage === "pending") onStatus?.("Analysing on CPU (compress → transcribe → encode), ~30–90 s…");
     } else if (ev.type === "data") {
       return (ev as { data: unknown[] }).data;
     }
@@ -117,7 +98,6 @@ async function cached(key: string, fn: () => Promise<AnalysisResult>): Promise<A
   if (hit) return hit;
   const res = await fn();
   cacheSet(key, res);
-  recordRun(res);
   return res;
 }
 
@@ -148,6 +128,5 @@ export async function simulateScript(
   const data = await run("/simulate_script", { script, voice }, onStatus);
   const result = data[0] as AnalysisResult;
   const video = data[1] as { url?: string; video?: { url?: string } } | null;
-  recordRun(result);
   return { result, videoUrl: video?.url ?? video?.video?.url ?? null };
 }

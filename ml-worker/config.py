@@ -15,10 +15,11 @@ def env_bool(name: str, default: bool = False) -> bool:
 # Forces the synthetic MockEncoder everywhere (pytest, CI, sandbox).
 MOCK_INFERENCE = env_bool("MOCK_INFERENCE", False)
 
-# mock | heuristic | tribe-v2 | tiny-tribe | mirage
-ENCODER_NAME = "mock" if MOCK_INFERENCE else os.getenv("NEUROCUT_ENCODER", "heuristic")
+# tiny-tribe (default, CPU neural) | heuristic (CPU features) | mock | tribe-v2 | mirage
+ENCODER_NAME = "mock" if MOCK_INFERENCE else os.getenv("NEUROCUT_ENCODER", "tiny-tribe")
+FALLBACK_ENCODER = "heuristic"
 
-# Media limits (PRD §4): compress on CPU before anything touches a GPU.
+# Media limits (PRD §4): compress before inference (free cpu-basic Space).
 MAX_DURATION_S = float(os.getenv("NEUROCUT_MAX_DURATION_S", "90"))
 TARGET_HEIGHT = 480
 TARGET_FPS = 15
@@ -29,9 +30,6 @@ MAX_TOURNAMENT_VARIANTS = 3
 # Model windowing (PRD §3): <=20 s segments, 2.0 s output grid.
 SEGMENT_S = 20.0
 OUTPUT_TR = 2.0
-
-# ZeroGPU: standard "large" GPU only, never xlarge.
-GPU_DURATION_S = int(os.getenv("NEUROCUT_GPU_DURATION_S", "45"))
 
 # Whisper model for word timestamps.
 WHISPER_MODEL = os.getenv("NEUROCUT_WHISPER_MODEL", "tiny")

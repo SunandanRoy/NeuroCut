@@ -23,10 +23,10 @@ For a local end-to-end run, set `NEXT_PUBLIC_HF_SPACE=http://localhost:7860`.
 
 ## Deploy (all free tiers)
 
-1. **Hugging Face Space**: create a Gradio Space (e.g. `you/neurocut-worker`). For a neural engine, choose ZeroGPU hardware (needs HF PRO for your own Spaces). The default `heuristic` engine runs on free CPU.
+1. **Hugging Face Space**: create a Gradio Space (e.g. `you/neurocut-worker`) on the free **CPU basic** hardware. It runs Tiny-TRIBE on CPU and falls back to the feature-based engine if the model can't load.
 2. **GitHub**: add repo secret `HF_TOKEN` (write token) and repo variable `HF_SPACE`. Pushes to `main` that touch `ml-worker/` deploy automatically.
 3. **Vercel**: import the repo with root directory `web/`. Set `NEXT_PUBLIC_HF_SPACE`, and optionally `GEMINI_API_KEY` / `GROQ_API_KEY`.
-4. **Engine**: on the Space, set `NEUROCUT_ENCODER=heuristic` (default) or `tribe-v2` (non-commercial; uncomment the GPU lines in `ml-worker/requirements.txt`).
+4. **Engine** (optional): `NEUROCUT_ENCODER=tiny-tribe` (default) or `heuristic`. See `ml-worker/README.md` for all variables.
 
 ## Regenerate demo data
 
