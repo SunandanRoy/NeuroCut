@@ -57,22 +57,22 @@ export default function MetricChart({
           }}
           style={{ cursor: onSeek ? "pointer" : "default" }}
         >
-          <CartesianGrid stroke="#2e2e2e" vertical={false} />
+          <CartesianGrid stroke="rgba(160,150,255,0.1)" vertical={false} />
           <XAxis
             dataKey="t"
             type="number"
             domain={[0, times[times.length - 1] ?? 0]}
             tickFormatter={fmtTime}
-            stroke="#9c9c9c"
+            stroke="#a9a5c9"
             tick={{ fontSize: 11 }}
             tickLine={false}
           />
-          <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} stroke="#9c9c9c" tick={{ fontSize: 11 }} tickLine={false} axisLine={false} />
+          <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} stroke="#a9a5c9" tick={{ fontSize: 11 }} tickLine={false} axisLine={false} />
           {events.map((e) => (
             <ReferenceArea key={e.id} x1={e.start_s} x2={e.end_s} fill={SEV_FILL[e.severity]} fillOpacity={0.12} ifOverflow="hidden" />
           ))}
           <Tooltip
-            contentStyle={{ background: "#191919", border: "1px solid #2e2e2e", borderRadius: 8, fontSize: 12 }}
+            contentStyle={{ background: "rgba(16,14,34,0.92)", border: "1px solid rgba(160,150,255,0.25)", borderRadius: 10, fontSize: 12 }}
             labelStyle={{ color: "#efefef" }}
             itemStyle={{ color: "#efefef" }}
             labelFormatter={(t) => fmtTime(Number(t))}
@@ -93,7 +93,7 @@ export default function MetricChart({
               strokeWidth={2}
               strokeDasharray={s.dashed ? "5 4" : undefined}
               dot={false}
-              activeDot={{ r: 4, stroke: "#191919", strokeWidth: 2 }}
+              activeDot={{ r: 4, stroke: "#0b0918", strokeWidth: 2 }}
               isAnimationActive={false}
             />
           ))}

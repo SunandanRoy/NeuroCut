@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
-import TimelinePlayer, { type SeekRequest } from "./TimelinePlayer";
-import FixerPanel from "./FixerPanel";
+import ResultsDeck from "./ResultsDeck";
+import AnalysisLoader from "./AnalysisLoader";
 import { simulateScript } from "@/lib/hfClient";
 import { SAMPLE_SCRIPT, SAMPLE_SCRIPT_TEXT } from "@/lib/sampleData";
 import type { AnalysisResult } from "@/lib/types";
@@ -16,7 +16,6 @@ export default function ScriptPrevisTab({ demo }: { demo: boolean }) {
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
-  const [seek, setSeek] = useState<SeekRequest | null>(null);
   const words = script.trim() ? script.trim().split(/\s+/).length : 0;
 
   async function run() {
@@ -39,9 +38,13 @@ export default function ScriptPrevisTab({ demo }: { demo: boolean }) {
 
   return (
     <div className="space-y-4">
-      <div className="card space-y-3 p-4">
+      <div className="card space-y-3 p-5">
         <div className="flex items-center justify-between">
-          <label htmlFor="script" className="text-sm font-medium">Paste your script (before you shoot)</label>
+          <div>
+            <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--accent-2)]">Before you shoot</div>
+            <label htmlFor="script" className="text-lg font-semibold">Paste your script and hear how it lands</label>
+            <p className="text-xs muted">We record a scratch voiceover, build a storyboard animatic and run it through the simulated viewer.</p>
+          </div>
           <span className={`text-xs tabular-nums ${words > MAX_WORDS ? "text-[#eb6263]" : "muted"}`}>
             {words}/{MAX_WORDS} words
           </span>
@@ -51,7 +54,7 @@ export default function ScriptPrevisTab({ demo }: { demo: boolean }) {
           value={script}
           onChange={(e) => setScript(e.target.value)}
           rows={7}
-          className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-3 text-sm outline-none focus:border-[var(--accent)]"
+          className="w-full rounded-xl border border-[var(--border)] bg-black/30 p-3 text-sm leading-relaxed outline-none transition focus:border-[var(--accent)] focus:shadow-[0_0_0_3px_rgba(155,140,255,0.2)]"
           placeholder="Hook, body, call to action…"
           readOnly={demo}
         />
@@ -59,7 +62,7 @@ export default function ScriptPrevisTab({ demo }: { demo: boolean }) {
           <select
             value={voice}
             onChange={(e) => setVoice(e.target.value)}
-            className="rounded-md border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1.5 text-sm"
+            className="rounded-lg border border-[var(--border)] bg-black/30 px-2 py-2 text-sm"
             disabled={demo}
           >
             {VOICES.map((v) => (
@@ -69,21 +72,16 @@ export default function ScriptPrevisTab({ demo }: { demo: boolean }) {
           <button
             onClick={run}
             disabled={!!status || !words || words > MAX_WORDS}
-            className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-sm font-medium text-black disabled:opacity-50"
+            className="btn-primary px-5 py-2 text-sm"
           >
-            {demo ? "Show demo simulation" : status ? "Simulating…" : "Simulate viewer response"}
+            {demo ? "▶ Show demo simulation" : status ? "Simulating…" : "🧠 Simulate viewer response"}
           </button>
-          {status && <span className="text-xs muted">{status}</span>}
           {demo && <span className="text-xs muted">Demo Mode: showing a pre-computed simulation.</span>}
         </div>
         {error && <p className="text-sm text-[#eb6263]">{error}</p>}
       </div>
-      {result && (
-        <>
-          <TimelinePlayer variant={result.variants[0]} videoUrl={videoUrl} seek={seek} />
-          <FixerPanel result={result} variant={result.variants[0]} onJump={(t) => setSeek({ t, nonce: Date.now() })} />
-        </>
-      )}
+      {status && <AnalysisLoader status={status} kind="script" />}
+      {result && !status && <ResultsDeck result={result} variant={result.variants[0]} videoUrl={videoUrl} />}
     </div>
   );
 }

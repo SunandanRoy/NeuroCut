@@ -2,31 +2,152 @@
 
 :root {
   color-scheme: dark;
-  --surface-0: #111111;
-  --surface-1: #191919;
-  --surface-2: #232323;
-  --border: #2e2e2e;
-  --text-primary: #efefef;
-  --text-secondary: #9c9c9c;
-  /* Categorical slots (validated dark steps, fixed order). */
+  --surface-0: #07060f;
+  --surface-1: rgba(22, 20, 40, 0.72);
+  --surface-2: rgba(40, 36, 70, 0.55);
+  --border: rgba(160, 150, 255, 0.14);
+  --text-primary: #f1efff;
+  --text-secondary: #a9a5c9;
+  /* Categorical slots (validated dark steps, fixed order). Colour follows the entity. */
   --series-1: #338ced;
   --series-2: #e76624;
   --series-3: #00a888;
   --series-4: #d28e05;
   --series-5: #e24d8b;
-  --accent: #9887ef;
+  --accent: #9b8cff;
+  --accent-2: #4fd1ff;
+  --glow: 0 0 40px rgba(155, 140, 255, 0.25);
 }
+
+html { scroll-behavior: smooth; }
 
 body {
   background: var(--surface-0);
   color: var(--text-primary);
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Inter", sans-serif;
+  overflow-x: hidden;
+}
+
+/* Slow-moving aurora behind everything. */
+.aurora {
+  position: fixed;
+  inset: -20vmax;
+  z-index: -2;
+  background:
+    radial-gradient(40vmax 30vmax at 15% 20%, rgba(124, 92, 255, 0.22), transparent 60%),
+    radial-gradient(35vmax 30vmax at 85% 15%, rgba(40, 190, 255, 0.16), transparent 60%),
+    radial-gradient(45vmax 35vmax at 70% 85%, rgba(255, 80, 170, 0.13), transparent 60%),
+    radial-gradient(30vmax 25vmax at 20% 90%, rgba(0, 200, 150, 0.10), transparent 60%);
+  filter: blur(10px);
+  animation: drift 28s ease-in-out infinite alternate;
+}
+.grid-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background-image:
+    linear-gradient(rgba(155, 140, 255, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(155, 140, 255, 0.05) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse at 50% 0%, black 30%, transparent 75%);
+}
+@keyframes drift {
+  0% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  100% { transform: translate3d(-4vmax, 3vmax, 0) rotate(8deg); }
 }
 
 .card {
   background: var(--surface-1);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 18px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
 }
+.card-glow { box-shadow: var(--glow); }
 
 .muted { color: var(--text-secondary); }
+
+.gradient-text {
+  background: linear-gradient(90deg, #c9b8ff, #7fd8ff 50%, #ff8fd0);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, #8b7bff, #4fc3ff);
+  color: #0a0820;
+  font-weight: 600;
+  border-radius: 12px;
+  box-shadow: 0 6px 24px rgba(120, 110, 255, 0.35);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s;
+}
+.btn-primary:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 10px 32px rgba(120, 110, 255, 0.5); }
+.btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.btn-ghost {
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 10px;
+  transition: background 0.15s, border-color 0.15s;
+}
+.btn-ghost:hover { background: rgba(255, 255, 255, 0.08); border-color: rgba(160, 150, 255, 0.35); }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 999px;
+  padding: 0.15rem 0.6rem;
+  font-size: 0.75rem;
+}
+
+.fade-up { animation: fadeUp 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.pulse-soft { animation: pulseSoft 2.4s ease-in-out infinite; }
+@keyframes pulseSoft {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+.spin-slow { animation: spin 14s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.shimmer {
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.12), transparent);
+  background-size: 200% 100%;
+  animation: shimmer 1.6s linear infinite;
+}
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+/* Neural signal travelling along brain connections. */
+.signal { stroke-dasharray: 4 10; animation: signal 1.6s linear infinite; }
+@keyframes signal { to { stroke-dashoffset: -28; } }
+
+.confetti-piece {
+  position: fixed;
+  top: -12px;
+  width: 8px;
+  height: 14px;
+  border-radius: 2px;
+  z-index: 60;
+  pointer-events: none;
+  animation: fall linear forwards;
+}
+@keyframes fall {
+  to { transform: translate3d(var(--dx), 110vh, 0) rotate(var(--rot)); opacity: 0.9; }
+}
+
+input[type="range"] { accent-color: var(--accent); }
+::selection { background: rgba(155, 140, 255, 0.35); }
+
+@media (prefers-reduced-motion: reduce) {
+  .aurora, .pulse-soft, .spin-slow, .shimmer, .signal, .fade-up, .confetti-piece { animation: none !important; }
+  .confetti-piece { display: none; }
+}

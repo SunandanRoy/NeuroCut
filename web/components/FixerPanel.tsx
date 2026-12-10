@@ -1,7 +1,10 @@
 "use client";
 import { useEffect, useState } from "react";
 import { fmtTime } from "./MetricChart";
+import ImpactSimulator, { EVENT_PLAIN } from "./ImpactSimulator";
 import { buildDiagnoseRequest } from "@/lib/diagnose";
+import { whatIf } from "@/lib/insights";
+import { METRIC_SYSTEMS, SYSTEM_BY_ID, type SystemId } from "@/lib/brain";
 import { METRIC_LABELS, type AnalysisResult, type DiagnoseResponse, type FixCard, type FlaggedEvent, type Variant } from "@/lib/types";
 
 const SEVERITY: Record<FlaggedEvent["severity"], { icon: string; label: string; cls: string }> = {
@@ -10,12 +13,6 @@ const SEVERITY: Record<FlaggedEvent["severity"], { icon: string; label: string; 
   low: { icon: "●", label: "Low", cls: "text-[#9c9c9c] border-[#9c9c9c]/40" },
 };
 
-const TYPE_LABEL: Record<FlaggedEvent["type"], string> = {
-  attention_drop: "Attention drop",
-  overload_spike: "Cognitive overload",
-  av_decouple: "A/V decoupling",
-  comprehension_dead_zone: "Comprehension dead zone",
-};
 
 function CopyButton({ text }: { text: string }) {
   const [done, setDone] = useState(false);
@@ -37,10 +34,12 @@ export default function FixerPanel({
   result,
   variant,
   onJump,
+  onSystem,
 }: {
   result: AnalysisResult;
   variant: Variant;
   onJump: (t: number) => void;
+  onSystem?: (id: SystemId) => void;
 }) {
   const [cards, setCards] = useState<Record<string, FixCard>>({});
   const [provider, setProvider] = useState<string>("");
@@ -76,13 +75,16 @@ export default function FixerPanel({
   }
 
   return (
-    <section className="card p-4">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <section className="card fade-up space-y-4 p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 className="font-medium">Edit Fixer · {variant.label}</h3>
+          <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--accent-2)]">Edit fixer</div>
+          <h3 className="text-lg font-semibold">
+            {events.length ? `${events.length} moment${events.length > 1 ? "s" : ""} to fix in ${variant.label}` : `${variant.label}: nothing to fix 🎉`}
+          </h3>
           <p className="text-xs muted">
             {events.length
-              ? `${events.length} flagged moment${events.length > 1 ? "s" : ""}. Only these timestamps and 3 lines of transcript are sent to the AI.`
+              ? "Generate fixes to get an exact cut instruction and a rewritten line for each one. Only the timestamps and 3 transcript lines are sent to the AI."
               : "No problem moments detected. Nice cut."}
           </p>
         </div>
@@ -90,28 +92,31 @@ export default function FixerPanel({
           <button
             onClick={generate}
             disabled={loading}
-            className="rounded-md bg-[var(--accent)] px-3 py-1.5 text-sm font-medium text-black disabled:opacity-50"
+            className="btn-primary px-4 py-2 text-sm"
           >
-            {loading ? "Writing fixes…" : Object.keys(cards).length ? "Regenerate fixes" : "Generate fixes"}
+            {loading ? "✍️ Writing fixes…" : Object.keys(cards).length ? "↻ Regenerate fixes" : "✨ Generate fixes"}
           </button>
         )}
       </div>
+      <ImpactSimulator key={variant.id} variant={variant} />
       {error && <p className="mb-2 text-sm text-[#eb6263]">Could not generate fixes: {error}</p>}
       {provider && (
         <p className="mb-2 text-xs muted">
           {provider === "rules" ? "Rule-based suggestions (no AI key configured or AI quota exhausted)." : `Written by ${provider}.`}
         </p>
       )}
-      <ol className="space-y-3">
+      <ol className="grid gap-3 xl:grid-cols-2">
         {events.map((e) => {
           const c = cards[e.id];
           const sev = SEVERITY[e.severity];
+          const plain = EVENT_PLAIN[e.type];
+          const gain = whatIf(variant, [e]).gain;
           return (
-            <li key={e.id} className="rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-3">
+            <li key={e.id} className="rounded-2xl border border-[var(--border)] bg-white/[0.03] p-4 transition hover:border-[var(--accent)]/40">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   onClick={() => onJump(e.start_s)}
-                  className="rounded bg-black/40 px-2 py-0.5 font-mono text-xs hover:bg-black/70"
+                  className="rounded-lg bg-black/40 px-2 py-1 font-mono text-xs hover:bg-black/70"
                   title="Jump video to this moment"
                 >
                   ▶ {fmtTime(e.start_s)}–{fmtTime(e.end_s)}
@@ -119,10 +124,22 @@ export default function FixerPanel({
                 <span className={`rounded border px-1.5 py-0.5 text-xs ${sev.cls}`}>
                   {sev.icon} {sev.label}
                 </span>
-                <span className="text-sm font-medium">{c?.title ?? TYPE_LABEL[e.type]}</span>
-                <span className="ml-auto text-xs muted">
-                  {METRIC_LABELS[e.metric]} {Math.round(e.value)} vs {Math.round(e.baseline)}
+                <span className="text-sm font-semibold">
+                  {plain.emoji} {c?.title ?? plain.name}
                 </span>
+                <span className="ml-auto text-xs muted">
+                  {METRIC_LABELS[e.metric]} {Math.round(e.value)} vs {Math.round(e.baseline)} nearby
+                </span>
+              </div>
+              <p className="mt-2 text-sm muted">{plain.plain}</p>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="muted">Brain systems involved:</span>
+                {METRIC_SYSTEMS[e.metric].map((id) => (
+                  <button key={id} className="chip hover:bg-white/10" onClick={() => onSystem?.(id)}>
+                    {SYSTEM_BY_ID[id].emoji} {SYSTEM_BY_ID[id].name}
+                  </button>
+                ))}
+                {gain > 0 && <span className="chip ml-auto text-[#3fd99a]">Fixing this: about +{gain} NeuroScore</span>}
               </div>
               {e.transcript_context.length > 0 && (
                 <blockquote className="mt-2 border-l-2 border-[var(--border)] pl-3 text-xs italic muted">
