@@ -40,6 +40,7 @@ class Word:
     text: str
     start: float
     end: float
+    p: float = 1.0  # speech recogniser's confidence in this word (1.0 = not measured)
 
 
 @dataclass
@@ -51,6 +52,7 @@ class MediaInput:
     words: list[Word] = field(default_factory=list)
     label: str = ""
     content_hash: str = ""
+    language: dict | None = None  # {"code", "p"} detected by the speech recogniser
 
 
 @dataclass
@@ -63,7 +65,11 @@ class EncoderOutput:
     hemodynamic_lag_s: how far the prediction lags the stimulus; atlas_mapper
                  shifts it back so timestamps line up with the video.
     objects:     optional per-frame image labels [{"t", "labels": [{"name", "p"}]}]
-                 from the vision backbone (neural engines only).
+                 from the vision backbone (neural engines only); each may carry
+                 "focus", a hex-coded coarse map of where that evidence sits.
+    drivers:     optional {"times", "picture"}: 0-100 share of the response
+                 driven by the picture (vs the sound), 1 s grid (neural only).
+    view:        optional part of the frame the vision backbone sees (fractions).
     """
 
     activations: np.ndarray
@@ -71,6 +77,8 @@ class EncoderOutput:
     space: str
     hemodynamic_lag_s: float = 0.0
     objects: list = field(default_factory=list)
+    drivers: dict | None = None
+    view: dict | None = None
 
 
 class BaseEncoder(ABC):
@@ -181,9 +189,22 @@ class MockEncoder(BaseEncoder):
                 scene = int(rng.integers(len(self._SCENES)))
             names = self._SCENES[scene]
             ps = np.sort(rng.dirichlet([6, 2, 1]))[::-1]
-            objects.append({"t": float(t), "labels": [{"name": n, "p": round(float(p), 3)} for n, p in zip(names, ps)]})
+            objects.append({"t": float(t), "labels": [{"name": n, "p": round(float(p), 3)} for n, p in zip(names, ps)],
+                            "focus": _blob_hex(rng.uniform(0.25, 0.75), rng.uniform(0.25, 0.75))})
         out.objects = objects
+        # Synthetic picture-vs-sound share (tests only; real values come from the model).
+        t = np.arange(int(np.ceil(media.duration_s)), dtype=float)
+        ph = rng.uniform(0, 2 * np.pi)
+        out.drivers = {"times": t, "picture": np.clip(55 + 25 * np.sin(2 * np.pi * t / 17 + ph), 0, 100)}
+        out.view = {"x0": 0.0556, "y0": 0.0556, "x1": 0.9444, "y1": 0.9444}
         return out
+
+
+def _blob_hex(cx: float, cy: float, n: int = 8) -> str:
+    """Synthetic 8x8 focus map (a soft blob) in the same hex format as the real one."""
+    g = (np.arange(n) + 0.5) / n
+    m = np.exp(-(((g[None, :] - cx) ** 2) + ((g[:, None] - cy) ** 2)) / 0.03)
+    return "".join("0123456789abcdef"[round(v * 15)] for v in (m / m.max()).ravel())
 
 
 # ---------------------------------------------------------------------- heuristic
@@ -314,8 +335,9 @@ class TinyTribeEncoder(BaseEncoder):
 
     def infer_batch(self, prepared: list, device: str = "cpu") -> list[EncoderOutput]:
         rt = self.load()
-        return [EncoderOutput(acts, self.tr, _vertex_space(acts.shape[1]), self.hemodynamic_lag_s, objects)
-                for _times, acts, objects in rt.infer(prepared, device)]
+        return [EncoderOutput(acts, self.tr, _vertex_space(acts.shape[1]), self.hemodynamic_lag_s, objects,
+                              extras.get("drivers"), extras.get("view"))
+                for _times, acts, objects, extras in rt.infer(prepared, device)]
 
     def encode_batch(self, medias: list[MediaInput]) -> list[EncoderOutput]:
         return self.infer_batch(self.prepare_batch(medias), "cpu")

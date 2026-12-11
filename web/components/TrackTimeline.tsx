@@ -1,14 +1,14 @@
 "use client";
 import { useMemo, useRef, useState } from "react";
-import { Activity, AudioLines, Flag, ScanEye, Scissors } from "lucide-react";
+import { Activity, AudioLines, EarOff, Flag, Layers, ScanEye, Scissors } from "lucide-react";
 import MetricChart, { type Series } from "./MetricChart";
 import { PanelHeader, SEVERITY } from "./kit";
-import { fmt, objectRuns } from "@/lib/insights";
+import { driverTrack, fmt, objectRuns } from "@/lib/insights";
 import { METRIC_COLORS } from "@/lib/brain";
 import { EVENT_INFO } from "@/lib/events";
 import { METRICS, METRIC_LABELS, type MetricKey, type Variant } from "@/lib/types";
 
-const LABEL_W = 112;
+const LABEL_W = 132;
 
 /** Editor-style multi-track view: shots, on-screen objects, speech,
  *  attention and flagged moments on one time axis, plus the metric chart. */
@@ -34,6 +34,8 @@ export default function TrackTimeline({
     return b.slice(0, -1).map((s, i) => ({ start: s, end: b[i + 1], n: i + 1 }));
   }, [cuts, dur]);
   const runs = useMemo(() => objectRuns(variant), [variant]);
+  const picture = useMemo(() => driverTrack(variant), [variant]);
+  const unclear = variant.speech?.unclear ?? [];
   const lines = useMemo(() => {
     const out: { start: number; end: number; text: string }[] = [];
     for (const w of variant.transcript) {
@@ -57,7 +59,7 @@ export default function TrackTimeline({
 
   const Row = ({ icon: Icon, label, children, h = 28 }: { icon: typeof Scissors; label: string; children: React.ReactNode; h?: number }) => (
     <div className="flex border-b border-[var(--border)] last:border-b-0">
-      <div className="flex shrink-0 items-center gap-1.5 border-r border-[var(--border)] px-3 text-[12px] muted" style={{ width: LABEL_W }}>
+      <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap border-r border-[var(--border)] px-3 text-[12px] muted" style={{ width: LABEL_W }}>
         <Icon size={13} className="subtle" />
         {label}
       </div>
@@ -147,6 +149,51 @@ export default function TrackTimeline({
               {!lines.length && <span className="absolute inset-0 flex items-center px-2 text-[11px] subtle">No speech detected</span>}
             </Row>
 
+            {unclear.length > 0 && (
+              <Row icon={EarOff} label="Hard to catch" h={24}>
+                {unclear.map((u, i) => (
+                  <button
+                    key={i}
+                    onClick={() => onSeek(u.start)}
+                    className="absolute inset-y-1 z-10 flex items-center gap-1 overflow-hidden whitespace-nowrap rounded-[4px] px-1 text-[11px]"
+                    style={{
+                      left: pct(u.start),
+                      minWidth: 14,
+                      width: `calc(${pct(Math.max(u.end - u.start, 0.4))} - 2px)`,
+                      background: "color-mix(in oklab, var(--status-medium) 16%, transparent)",
+                      border: "1px solid color-mix(in oklab, var(--status-medium) 45%, transparent)",
+                      color: "var(--status-medium)",
+                    }}
+                    title={`Hard to catch · “${u.text}” · recogniser confidence ${Math.round(u.p * 100)}% · ${fmt(u.start)}`}
+                  >
+                    <EarOff size={10} className="shrink-0" />
+                    <span className="truncate">{u.text}</span>
+                  </button>
+                ))}
+              </Row>
+            )}
+
+            <Row icon={Layers} label="Picture / sound" h={36}>
+              {picture ? (
+                <div
+                  className="absolute inset-y-1 inset-x-0 flex overflow-hidden rounded-[4px]"
+                  title="Top band = share of the predicted response driven by the picture; bottom = by the sound. Measured by removing each input."
+                >
+                  <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-black/40" />
+                  {picture.map((p, i) => (
+                    <div key={i} className="flex h-full flex-1 flex-col">
+                      <div style={{ height: `${p}%`, background: "var(--picture)" }} />
+                      <div className="flex-1" style={{ background: "var(--sound)" }} />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <span className="absolute inset-0 flex items-center px-2 text-[11px] subtle">
+                  {isNeural ? "Picture and sound contribute evenly throughout" : "Runs with the neural engine"}
+                </span>
+              )}
+            </Row>
+
             <Row icon={Activity} label="Attention" h={22}>
               <div className="absolute inset-y-1 inset-x-0 flex overflow-hidden rounded-[4px]">
                 {variant.metrics.attention.map((a, i) => (
@@ -230,7 +277,16 @@ export default function TrackTimeline({
           })}
         </div>
         <MetricChart times={variant.times} series={series} currentTime={time} events={variant.flagged_events} onSeek={onSeek} height={240} />
-        <p className="mt-1 text-[12px] subtle">0–100 scale, 50 = typical for this engine. Shaded bands are flagged moments.</p>
+        <p className="mt-1 text-[12px] subtle">
+          0–100 scale, 50 = typical for this engine. Shaded bands are flagged moments.
+          {picture && (
+            <>
+              {" "}Picture / sound row:{" "}
+              <span className="inline-block h-2 w-2 rounded-sm align-middle" style={{ background: "var(--picture)" }} /> picture{" "}
+              <span className="inline-block h-2 w-2 rounded-sm align-middle" style={{ background: "var(--sound)" }} /> sound.
+            </>
+          )}
+        </p>
       </div>
     </section>
   );

@@ -185,3 +185,83 @@ def test_top_labels_and_clean_names():
     assert out[0]["t"] == 0.0
     assert [l["name"] for l in out[0]["labels"]] == ["tabby cat", "golden retriever"]  # 0.05 < min_p
     assert out[1]["labels"][0] == {"name": "laptop computer", "p": 0.8}
+
+
+# ------------------------------------------------ hidden-feature helpers (1.2)
+import numpy as np
+
+
+def test_focus_map_points_at_the_evidence():
+    fmap = np.zeros((2, 4, 8, 8))
+    fmap[0, 1, 2, 5] = 3.0   # frame 0: channel 1 fires at row 2, col 5
+    fmap[1, 0, 7, 0] = 1.0   # frame 1: channel 0 fires at row 7, col 0
+    weight = np.zeros((3, 4))
+    weight[2, 1] = 1.0       # class 2 reads channel 1
+    weight[0, 0] = 1.0       # class 0 reads channel 0
+    maps = ttr.focus_maps(fmap, weight, np.array([2, 0]))
+    assert [len(m) for m in maps] == [64, 64]
+    assert maps[0].index("f") == 2 * 8 + 5 and maps[0].count("0") == 63
+    assert maps[1].index("f") == 7 * 8 + 0
+    # Negative evidence is clipped; an all-negative frame is all zeros (no crash).
+    assert ttr.focus_maps(-np.ones((1, 4, 8, 8)), weight, np.array([0]))[0] == "0" * 64
+
+
+def test_picture_share_follows_what_moves_the_prediction():
+    full = np.zeros((1, 3, 4))
+    no_v = full.copy(); no_v[0, 0] += 3.0   # step 0: removing the picture changes a lot
+    no_a = full.copy(); no_a[0, 1] += 3.0   # step 1: removing the sound changes a lot
+    share = ttr.picture_share(full, no_a, no_v)
+    assert share[0, 0] == 100.0 and share[0, 1] == 0.0 and share[0, 2] == 50.0  # step 2: neither -> even
+
+
+def test_view_box_from_processor_crop():
+    proc = types.SimpleNamespace(size={"shortest_edge": 288}, crop_size={"height": 256, "width": 256},
+                                 do_center_crop=True)
+    v = ttr.view_box(proc)
+    assert v == {"x0": 0.0556, "y0": 0.0556, "x1": 0.9444, "y1": 0.9444}
+    assert ttr.view_box(types.SimpleNamespace(size=256, crop_size=256))["x0"] == 0.0
+
+
+class _Pred:
+    def __init__(self, a):
+        self.a = a
+
+    def transpose(self, i, j):
+        return _Pred(np.swapaxes(self.a, i, j))
+
+    def float(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self.a
+
+
+class _FakeStudent:
+    """Mimics TinyTribeV3's training-only modality-dropout branch."""
+
+    def __init__(self):
+        self.training, self.modality_dropout, self.stoch_depth_max = False, 0.3, 0.2
+
+    def _modality_dropout(self, t, a, v, B):  # real one is random; must be replaced
+        raise AssertionError("random dropout must never run at inference")
+
+    def __call__(self, t, a, v, sid):
+        if self.training and self.modality_dropout > 0:
+            t, a, v = self._modality_dropout(t, a, v, len(sid))
+        pred = a.sum(-1, keepdims=True) + 10 * v.sum(-1, keepdims=True)  # (B, T, 1)
+        return {"prediction": _Pred(np.swapaxes(pred, 1, 2))}           # (B, n_v, T)
+
+
+def test_without_drops_exactly_one_input_and_restores_the_model():
+    rt = ttr.TinyTribeRuntime.__new__(ttr.TinyTribeRuntime)
+    rt.torch = types.SimpleNamespace(zeros_like=np.zeros_like)
+    rt.model = _FakeStudent()
+    t, a, v, sid = np.zeros((1, 5, 2)), np.ones((1, 5, 2)), np.ones((1, 5, 2)), np.zeros(1)
+    assert (rt._without(t, a, v, sid, drop="audio") == 20).all()   # only video left: 10 * 2
+    assert (rt._without(t, a, v, sid, drop="video") == 2).all()    # only audio left
+    m = rt.model
+    assert (m.training, m.modality_dropout, m.stoch_depth_max) == (False, 0.3, 0.2)
+    assert "_modality_dropout" not in m.__dict__

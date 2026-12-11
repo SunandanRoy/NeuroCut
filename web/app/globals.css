@@ -24,6 +24,9 @@
   --series-3: #00a888;
   --series-4: #d28e05;
   --series-5: #e24d8b;
+  /* Picture vs sound track (two fixed entities, outside the metric slots). */
+  --picture: #7b8cff;
+  --sound: #5fb6a8;
   /* Status (always paired with an icon and a label). */
   --status-high: #e5484d;
   --status-medium: #f5a524;

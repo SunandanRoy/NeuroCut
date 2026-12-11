@@ -14,11 +14,11 @@ import config
 from media.features import scene_track
 from media.preprocessor import MediaError, preprocess
 from media.script_previs import ScriptError
-from media.transcriber import transcribe
+from media.transcriber import transcribe_with_language
 from models import atlas_mapper as am
 from models.encoder_adapter import BaseEncoder, EncoderOutput, MediaInput, get_encoder
 
-SCHEMA_VERSION = "1.1"
+SCHEMA_VERSION = "1.2"
 EncodeFn = Callable[[list[MediaInput]], list[EncoderOutput]]
 
 
@@ -26,11 +26,49 @@ def _r(x: np.ndarray, nd: int = 1) -> list[float]:
     return [round(float(v), nd) for v in x]
 
 
+UNCLEAR_P = 0.5      # recogniser confidence below this = "may be hard to catch"
+UNCLEAR_GAP_S = 0.4  # neighbouring unclear words closer than this form one phrase
+MAX_UNCLEAR = 12
+
+
+def unclear_words(words) -> list[dict]:
+    """Phrases the speech recogniser was unsure about: [{"start", "end", "text", "p"}].
+    A recogniser that struggles is a fair proxy for viewers who would too
+    (mumbling, music over the voice), but names and jargon also trip it."""
+    out: list[dict] = []
+    for w in words:
+        p = float(getattr(w, "p", 1.0))
+        text = w.text.strip(" ,.;:!?\"'()")
+        if p >= UNCLEAR_P or sum(ch.isalpha() for ch in text) < 2:
+            continue
+        if out and w.start - out[-1]["end"] < UNCLEAR_GAP_S:
+            last = out[-1]
+            last.update(end=round(w.end, 2), text=f"{last['text']} {text}", p=min(last["p"], round(p, 2)))
+        else:
+            out.append({"start": round(w.start, 2), "end": round(w.end, 2), "text": text, "p": round(p, 2)})
+    return sorted(sorted(out, key=lambda u: u["p"])[:MAX_UNCLEAR], key=lambda u: u["start"])
+
+
+def drivers_on_grid(drivers: dict | None, times: np.ndarray) -> dict | None:
+    """Picture-vs-sound share resampled onto the result's time grid (no lag shift:
+    it describes the inputs, not the delayed brain response)."""
+    if not drivers:
+        return None
+    try:
+        t = np.asarray(drivers["times"], dtype=float) + 0.5  # 1 s bins -> bin centres
+        v = np.asarray(drivers["picture"], dtype=float)
+        if t.size == 0 or t.size != v.size:
+            return None
+        return {"picture": _r(np.clip(np.interp(times, t, v), 0, 100))}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def prepare(path: str, vid: str, label: str) -> tuple[MediaInput, dict]:
     pm = preprocess(path)
-    words = transcribe(pm.audio_path)
+    words, language = transcribe_with_language(pm.audio_path)
     media = MediaInput(id=vid, duration_s=pm.duration_s, video_path=pm.video_path, audio_path=pm.audio_path,
-                       words=words, label=label, content_hash=pm.content_hash)
+                       words=words, label=label, content_hash=pm.content_hash, language=language)
     meta = {"truncated": pm.truncated, "original_duration_s": round(pm.original_duration_s, 2)}
     return media, meta
 
@@ -55,6 +93,11 @@ def analyze(medias: list[MediaInput], encoder: BaseEncoder, mode: str,
             "summary": summary,
             "flagged_events": am.detect_anomalies(s.times, metrics, m.words, m.id),
             "transcript": [{"text": w.text, "start": round(w.start, 2), "end": round(w.end, 2)} for w in m.words],
+            "speech": {"language": m.language, "unclear": unclear_words(m.words)},
+            # Share of the response driven by the picture vs the sound (neural only).
+            "drivers": drivers_on_grid(o.drivers, s.times),
+            # Part of each frame the image model actually sees (neural only).
+            "vision_view": o.view,
             # What is on screen (neural engines only) and measured editing rhythm.
             "objects": [ob for ob in (o.objects or []) if ob["t"] <= m.duration_s + 1e-6],
             "scene": scene_track(m, s.times),

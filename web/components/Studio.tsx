@@ -1,11 +1,12 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
-import { Captions, Pause, Play, RotateCw, Scissors, ScanEye, Flag, Activity, Keyboard } from "lucide-react";
+import { Captions, Pause, Play, RotateCw, Scissors, ScanEye, Flag, Activity, Keyboard, Crosshair, EarOff } from "lucide-react";
+import FocusOverlay from "./FocusOverlay";
 import { HeatLegend } from "./Brain3D";
 import { LevelBar, Seg, SEVERITY } from "./kit";
 import type { BrainView } from "./Brain3D";
-import { fmt, keyMoments, objectsAt } from "@/lib/insights";
+import { driverAt, fmt, focusAt, keyMoments, objectsAt } from "@/lib/insights";
 import { BRAIN_SYSTEMS, METRIC_COLORS, METRIC_LABELS_SHORT, SYSTEM_BY_ID, narrate, systemLevels, type SystemId } from "@/lib/brain";
 import { EVENT_INFO } from "@/lib/events";
 import { METRICS, METRIC_LABELS, type MetricKey, type Variant } from "@/lib/types";
@@ -63,6 +64,9 @@ export default function Studio({
   const [surface, setSurface] = useState<"folded" | "inflated">("folded");
   const [rotate, setRotate] = useState(false);
   const [keys, setKeys] = useState(false);
+  const [showFocus, setShowFocus] = useState(true);
+  const [aspect, setAspect] = useState(16 / 9);
+  const hasFocus = useMemo(() => (variant.objects ?? []).some((o) => o.focus), [variant]);
   const duration = variant.duration_s;
   const events = useMemo(() => [...variant.flagged_events].sort((a, b) => a.start_s - b.start_s), [variant]);
   const cuts = variant.scene?.cuts ?? [];
@@ -130,6 +134,7 @@ export default function Studio({
       } else if (e.key === "." || e.key === ",") {
         seekTo(time + (e.key === "." ? 2 : -2));
       } else if (e.key.toLowerCase() === "a") setHud((h) => !h);
+      else if (e.key.toLowerCase() === "f") setShowFocus((f) => !f);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -141,10 +146,14 @@ export default function Studio({
   const shot = cuts.filter((c) => c <= time + 0.01).length + 1;
   const objects = objectsAt(variant, time).filter((o) => o.p >= 0.12).slice(0, 2);
   const active = events.find((e) => time >= e.start_s && time <= e.end_s + 0.5);
-  const caption = useMemo(() => {
-    const words = variant.transcript.filter((w) => w.start <= time + 1.2 && w.end >= time - 1.2);
-    return words.map((w) => w.text).join(" ");
-  }, [variant, time]);
+  const caption = useMemo(
+    () => variant.transcript.filter((w) => w.start <= time + 1.2 && w.end >= time - 1.2),
+    [variant, time],
+  );
+  const unclear = variant.speech?.unclear ?? [];
+  const isUnclear = (w: { start: number; end: number }) => unclear.some((u) => w.start < u.end + 0.01 && w.end > u.start - 0.01);
+  const focus = hasFocus && showFocus ? focusAt(variant, time) : null;
+  const picture = driverAt(variant, time);
 
   const notes: Note[] = useMemo(() => {
     const [peak, dip] = keyMoments(variant);
@@ -153,6 +162,7 @@ export default function Studio({
       ...events.map((e) => ({ t: e.start_s, text: EVENT_INFO[e.type].starts, Icon: Flag, color: SEVERITY[e.severity].color })),
       { t: peak.t, text: `Peak attention · ${Math.round(peak.value)}`, Icon: Activity, color: "var(--status-good)" },
       { t: dip.t, text: `Lowest attention · ${Math.round(dip.value)}`, Icon: Activity, color: "var(--status-medium)" },
+      ...(variant.speech?.unclear ?? []).map((u) => ({ t: u.start, text: `Hard to catch · “${u.text}”`, Icon: EarOff, color: "var(--status-medium)" })),
     ];
   }, [variant, cuts, events]);
   const toasts = notes.filter((n) => time >= n.t && time < n.t + 2.2).slice(-3);
@@ -170,6 +180,10 @@ export default function Studio({
               onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
               onPlay={() => setPlaying(true)}
               onPause={() => setPlaying(false)}
+              onLoadedMetadata={(e) => {
+                const el = e.currentTarget;
+                if (el.videoWidth && el.videoHeight) setAspect(el.videoWidth / el.videoHeight);
+              }}
               onClick={toggle}
               playsInline
             />
@@ -180,6 +194,7 @@ export default function Studio({
             </div>
           )}
 
+          {hud && focus && <FocusOverlay focus={focus.focus} view={variant.vision_view} aspect={videoUrl ? aspect : 16 / 9} />}
           {hud && (
             <div className="pointer-events-none absolute inset-0 p-3 text-[12px]">
               <div className="flex items-start justify-between gap-2">
@@ -190,8 +205,12 @@ export default function Studio({
                     <span className="subtle num">· {fmt(time)}</span>
                   </span>
                   {objects.map((o) => (
-                    <span key={o.name} className="hud-pop inline-flex items-center gap-1.5 rounded-md bg-black/65 px-2 py-1 backdrop-blur">
-                      <ScanEye size={12} className="subtle" />
+                    <span
+                      key={o.name}
+                      className="hud-pop inline-flex items-center gap-1.5 rounded-md bg-black/65 px-2 py-1 backdrop-blur"
+                      title={focus?.name === o.name ? "The glow marks where the image model found this. It is not eye-tracking." : undefined}
+                    >
+                      {focus?.name === o.name ? <Crosshair size={12} style={{ color: "#ffd27a" }} /> : <ScanEye size={12} className="subtle" />}
                       <span className="capitalize">{o.name}</span>
                       <span className="num subtle">{Math.round(o.p * 100)}%</span>
                     </span>
@@ -218,9 +237,22 @@ export default function Studio({
                   </span>
                 ))}
               </div>
-              {caption && (
+              {caption.length > 0 && (
                 <div className="absolute inset-x-0 bottom-12 flex justify-center px-10">
-                  <span className="max-w-[80%] rounded bg-black/70 px-2 py-0.5 text-center text-[13px] leading-snug">{caption}</span>
+                  <span className="max-w-[80%] rounded bg-black/70 px-2 py-0.5 text-center text-[13px] leading-snug">
+                    {caption.map((w, i) => (
+                      <span key={`${w.start}-${i}`}>
+                        {i > 0 && " "}
+                        {isUnclear(w) ? (
+                          <span className="underline decoration-dotted decoration-2 underline-offset-4" style={{ textDecorationColor: "var(--status-medium)" }}>
+                            {w.text}
+                          </span>
+                        ) : (
+                          w.text
+                        )}
+                      </span>
+                    ))}
+                  </span>
                 </div>
               )}
             </div>
@@ -248,6 +280,15 @@ export default function Studio({
           <button className={`btn btn-sm ${hud ? "" : "btn-quiet"}`} onClick={() => setHud((h) => !h)} title="Toggle annotations (A)">
             <Captions size={14} /> Annotations
           </button>
+          {hasFocus && (
+            <button
+              className={`btn btn-sm ${showFocus ? "" : "btn-quiet"}`}
+              onClick={() => setShowFocus((f) => !f)}
+              title="Glow where the image model found the labelled object (F). Not eye-tracking."
+            >
+              <Crosshair size={14} /> Focus
+            </button>
+          )}
           <div className="relative">
             <button className="btn btn-quiet btn-sm" onClick={() => setKeys((k) => !k)} aria-label="Keyboard shortcuts">
               <Keyboard size={14} />
@@ -259,6 +300,7 @@ export default function Studio({
                   ["← →", "Previous / next flagged moment"],
                   [", .", "Back / forward 2 s"],
                   ["A", "Toggle annotations"],
+                  ["F", "Toggle focus glow"],
                 ].map(([k, d]) => (
                   <div key={k} className="flex justify-between py-0.5">
                     <kbd className="rounded border border-[var(--border-strong)] px-1 font-mono">{k}</kbd>
@@ -290,13 +332,22 @@ export default function Studio({
               </div>
             ))}
           </div>
-          <div className="mt-4 grid grid-cols-3 gap-px overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--border)] text-[12px]">
+          <div
+            className={`mt-4 grid gap-px overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--border)] text-[12px] ${
+              picture == null ? "grid-cols-3" : "grid-cols-2 sm:grid-cols-4"
+            }`}
+          >
             {[
               ["Shot", `${shot}`],
               ["On screen", objects[0]?.name ?? "–"],
               ["Pace", variant.scene ? `${(variant.scene.speech_rate[Math.min(variant.scene.speech_rate.length - 1, Math.round(time / 2))] ?? 0).toFixed(1)} w/s` : "–"],
+              ...(picture == null ? [] : [["Driven by", picture >= 50 ? `Picture ${Math.round(picture)}%` : `Sound ${Math.round(100 - picture)}%`]]),
             ].map(([k, v]) => (
-              <div key={k} className="bg-[var(--panel)] px-3 py-2">
+              <div
+                key={k}
+                className="bg-[var(--panel)] px-3 py-2"
+                title={k === "Driven by" ? "How much the predicted response leans on the picture vs the sound right now, measured by removing each one." : undefined}
+              >
                 <div className="subtle">{k}</div>
                 <div className={`num truncate ${k === "On screen" ? "capitalize" : ""}`}>{v}</div>
               </div>

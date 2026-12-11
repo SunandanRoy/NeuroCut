@@ -125,6 +125,26 @@ export function findings(v: Variant): Finding[] {
   if (s.cognitive_load >= 58) out.push({ kind: "risk", title: "Heavy cognitive load", detail: `Load averages ${Math.round(s.cognitive_load)}. Split dense lines and show one idea per shot.` });
   if (s.emotional_salience >= 56) out.push({ kind: "strength", title: "Emotionally engaging", detail: `Emotional salience averages ${Math.round(s.emotional_salience)}, which helps memory and sharing.` });
 
+  const unclear = v.speech?.unclear ?? [];
+  if (unclear.length) {
+    const u = unclear[0];
+    out.push({
+      kind: "risk",
+      title: unclear.length === 1 ? "A word may be hard to catch" : `${unclear.length} spots may be hard to catch`,
+      detail: `The speech recogniser struggled with "${u.text}" at ${fmt(u.start)}${unclear.length > 1 ? " and elsewhere" : ""}. Check mic level and music under the voice, or add captions. Names and technical terms can trigger this too.`,
+      t: u.start,
+    });
+  }
+
+  const pic = driverTrack(v);
+  if (pic) {
+    const mean = pic.reduce((a, b) => a + b, 0) / pic.length;
+    if (mean >= 62)
+      out.push({ kind: "info", title: "The picture carries this video", detail: `About ${Math.round(mean)}% of the predicted response comes from the visuals, so it should hold up when played muted.` });
+    else if (mean <= 38)
+      out.push({ kind: "info", title: "The sound carries this video", detail: `About ${Math.round(100 - mean)}% of the predicted response comes from the soundtrack. Most feeds autoplay muted: add captions and on-screen text.` });
+  }
+
   const order = { risk: 0, strength: 1, info: 2 };
   return out.sort((a, b) => order[a.kind] - order[b.kind]).slice(0, 6);
 }
@@ -208,4 +228,46 @@ export function objectRuns(v: Variant): { name: string; start: number; end: numb
     } else runs.push({ name: top.name, start: f.t, end, p: top.p, n: 1 });
   });
   return runs.map((r) => ({ name: r.name, start: r.start, end: r.end, p: r.p / r.n }));
+}
+
+/** Picture share track (0-100 on `times`), or null when missing or too flat to mean anything. */
+export function driverTrack(v: Variant): number[] | null {
+  const p = v.drivers?.picture;
+  if (!p || p.length < 2 || p.length !== v.times.length) return null;
+  return Math.max(...p) - Math.min(...p) >= 8 ? p : null;
+}
+
+/** Picture share at time t (0-100), or null. */
+export function driverAt(v: Variant, t: number): number | null {
+  const p = driverTrack(v);
+  if (!p) return null;
+  const ts = v.times;
+  if (t <= ts[0]) return p[0];
+  for (let i = 1; i < ts.length; i++) {
+    if (t <= ts[i]) return p[i - 1] + ((p[i] - p[i - 1]) * (t - ts[i - 1])) / (ts[i] - ts[i - 1]);
+  }
+  return p[p.length - 1];
+}
+
+/** Focus map + label of the latest sampled frame at or before t. */
+export function focusAt(v: Variant, t: number): { focus: string; name: string } | null {
+  const o = v.objects ?? [];
+  let best: (typeof o)[number] | null = null;
+  for (const f of o) if (f.t <= t + 0.01) best = f;
+  if (!best?.focus || !best.labels[0]) return null;
+  return { focus: best.focus, name: best.labels[0].name };
+}
+
+/** Unclear phrase being spoken at time t. */
+export function unclearAt(v: Variant, t: number) {
+  return (v.speech?.unclear ?? []).find((u) => t >= u.start - 0.15 && t <= u.end + 0.15) ?? null;
+}
+
+/** "en" -> "English" (falls back to the code). */
+export function languageName(code: string): string {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "language" }).of(code) ?? code;
+  } catch {
+    return code;
+  }
 }

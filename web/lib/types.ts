@@ -1,4 +1,4 @@
-// Mirrors ml-worker/pipeline.py (schema_version 1.1). Keep in sync.
+// Mirrors ml-worker/pipeline.py (schema_version 1.2). Keep in sync.
 export const METRICS = [
   "attention",
   "comprehension",
@@ -49,6 +49,31 @@ export interface Summary extends Record<MetricKey, number> {
 export interface ObjectFrame {
   t: number;
   labels: { name: string; p: number }[];
+  /** 8x8 map, row-major, one hex digit per cell (0 = none, f = strongest):
+   * where in the model's view the top label's evidence sits. */
+  focus?: string;
+}
+
+/** Part of each frame the image model sees (fractions of width/height). */
+export interface ViewBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/** A phrase the speech recogniser was unsure about. */
+export interface UnclearPhrase {
+  start: number;
+  end: number;
+  text: string;
+  /** Recogniser confidence 0-1 (lowest word in the phrase). */
+  p: number;
+}
+
+export interface SpeechInfo {
+  language: { code: string; p: number } | null;
+  unclear: UnclearPhrase[];
 }
 
 /** Measured editing rhythm on the output grid (engine-independent). */
@@ -71,6 +96,12 @@ export interface Variant {
   /** Image-classifier labels, ~1 per second (neural engine only; may be empty). */
   objects?: ObjectFrame[];
   scene?: SceneTrack;
+  /** Recogniser confidence flags + detected language (schema 1.2). */
+  speech?: SpeechInfo;
+  /** 0-100 share of the predicted response driven by the picture (rest = sound),
+   * on `times`. Neural engine only; null otherwise. */
+  drivers?: { picture: number[] } | null;
+  vision_view?: ViewBox | null;
   truncated?: boolean;
   original_duration_s?: number;
   tts_engine?: string;

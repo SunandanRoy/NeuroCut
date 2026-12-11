@@ -205,3 +205,31 @@ def test_cut_detected_when_tones_are_similar(tmp_path):
     f = features.extract_features(MediaInput("A", pm.duration_s, pm.video_path, pm.audio_path))
     cuts = f.t[f.cuts > 0]
     assert len(cuts) == 1 and abs(cuts[0] - 4.0) < 0.6
+
+
+def test_unclear_words_merge_into_phrases():
+    from models.encoder_adapter import Word
+
+    words = [Word("hello", 0.0, 0.4, 0.95), Word("photophosph", 1.0, 1.6, 0.2), Word("orylation", 1.7, 2.1, 0.35),
+             Word("is", 2.2, 2.3, 0.1), Word("great", 2.4, 2.8, 0.99), Word("uh", 5.0, 5.2, 0.3), Word("-", 6, 6.1, 0.0)]
+    u = pipeline.unclear_words(words)
+    assert [x["text"] for x in u] == ["photophosph orylation is", "uh"]   # 1-letter / no-letter words never start a flag
+    assert u[0] == {"start": 1.0, "end": 2.3, "text": "photophosph orylation is", "p": 0.1}
+
+
+def test_drivers_resampled_to_result_grid():
+    d = pipeline.drivers_on_grid({"times": np.arange(6.0), "picture": np.array([0, 20, 40, 60, 80, 100.0])},
+                                 np.array([0.0, 2.0, 4.0]))
+    assert d == {"picture": [0.0, 30.0, 70.0]}  # 1 s bins are centred on .5
+    assert pipeline.drivers_on_grid(None, np.array([0.0])) is None
+
+
+def test_result_carries_schema_1_2_extras():
+    m = MediaInput("A", 12.0, label="x", content_hash="h1")
+    r = pipeline.analyze([m], MockEncoder(), "single")
+    v = r["variants"][0]
+    assert r["schema_version"] == "1.2"
+    assert len(v["drivers"]["picture"]) == len(v["times"])
+    assert v["vision_view"]["x0"] > 0
+    assert all(len(o["focus"]) == 64 for o in v["objects"])
+    assert v["speech"] == {"language": None, "unclear": []}

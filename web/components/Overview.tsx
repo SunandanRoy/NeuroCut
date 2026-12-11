@@ -2,7 +2,7 @@
 import { useMemo, useState } from "react";
 import { ArrowUpRight, CircleCheck, Download, FileJson, FileSpreadsheet, Image as ImageIcon, Info, TriangleAlert } from "lucide-react";
 import { Sparkline } from "./kit";
-import { editStats, findings, fmt, keyMoments, rating, TYPICAL_SCORE } from "@/lib/insights";
+import { editStats, findings, fmt, keyMoments, languageName, rating, TYPICAL_SCORE } from "@/lib/insights";
 import { METRIC_COLORS, METRIC_STORY } from "@/lib/brain";
 import { download, exportJSON, renderShareCard, slug, toCSV } from "@/lib/shareCard";
 import { METRICS, METRIC_HELP, METRIC_LABELS, type AnalysisResult, type Variant } from "@/lib/types";
@@ -90,6 +90,11 @@ export default function Overview({
         </div>
         <span className="tag num">{fmt(variant.duration_s)}</span>
         {variant.truncated && <span className="tag">Trimmed to first 90 s</span>}
+        {variant.speech?.language && (
+          <span className="tag" title={`Detected by the speech recogniser (${Math.round(variant.speech.language.p * 100)}% sure)`}>
+            Speech: {languageName(variant.speech.language.code)}
+          </span>
+        )}
         <ExportMenu result={result} variant={variant} />
       </div>
 

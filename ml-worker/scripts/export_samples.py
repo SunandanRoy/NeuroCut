@@ -38,9 +38,17 @@ SCRIPT = (
 )
 
 
+DEMO_JARGON = {"photophosphorylation", "nadph", "thylakoid", "cholinergic", "dopaminergic", "a2a"}
+
+
 def media_from(script, vid, label):
     pv = build_previs(script)
-    return MediaInput(vid, pv.duration_s, pv.video_path, pv.audio_path, pv.words, label, f"demo:{vid}:{label}")
+    # Illustrative only: the offline voice has no recogniser, so dense jargon
+    # gets a low confidence, standing in for what Whisper reports on such words.
+    for w in pv.words:
+        w.p = 0.32 if w.text.strip(",.;:").lower() in DEMO_JARGON else 0.97
+    return MediaInput(vid, pv.duration_s, pv.video_path, pv.audio_path, pv.words, label, f"demo:{vid}:{label}",
+                      language={"code": "en", "p": 0.99})
 
 
 def main():
@@ -52,7 +60,8 @@ def main():
     script = pipeline.analyze([media_from(SCRIPT, "A", "Script draft")], enc, "script",
                               metas=[{"tts_engine": "offline-estimate", "script": SCRIPT}])
     for r in (single, tournament, script):
-        r["engine"]["note"] = "Pre-computed demo data (CPU heuristic engine, offline voice)."
+        r["engine"]["note"] = ("Pre-computed demo data (CPU heuristic engine, offline voice; "
+                              "hard-to-catch word flags are illustrative).")
     out = os.path.join(os.path.dirname(__file__), "../../web/lib/sampleData.json")
     with open(out, "w") as f:
         json.dump({"single": single, "tournament": tournament, "script": script}, f, separators=(",", ":"))

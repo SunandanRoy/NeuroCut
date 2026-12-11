@@ -26,6 +26,7 @@ and each training clip has 5 steps, so we feed 5 s clips => 1 s per step.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import inspect
 import io
 import os
@@ -46,6 +47,8 @@ CODE_URL = os.getenv(
 TORCH_THREADS = int(os.getenv("NEUROCUT_TORCH_THREADS", "2"))
 CACHE_DIR = os.path.expanduser(os.getenv("NEUROCUT_CACHE_DIR", "~/.cache/neurocut"))
 
+_log = logging.getLogger("neurocut")
+
 CLIP_S = 5.0
 TARGET_T = 5
 SR = 16_000
@@ -63,6 +66,7 @@ class PreparedClip:
     frame_index: np.ndarray | None  # (B, 5) rows into pixel_values
     mel: object | None            # torch.Tensor (B, 80, 3000)
     frame_times: np.ndarray | None = None  # (n_unique_frames,) seconds of each pixel_values row
+    view: dict | None = None  # part of the frame the image model sees (fractions)
 
 
 class TinyTribeLoadError(RuntimeError):
@@ -275,7 +279,7 @@ class TinyTribeRuntime:
         proc, _, fe, _ = self.backbones
         torch = self.torch
         windows = clip_windows(duration)
-        pixel_values = frame_index = mel = frame_times = None
+        pixel_values = frame_index = mel = frame_times = view = None
         if video_path:
             frames, fps = sample_frames(video_path, duration)
             if len(frames):
@@ -286,16 +290,21 @@ class TinyTribeRuntime:
                                           ["pixel_values"] for i in range(0, len(used), 32)])
                 frame_index = np.searchsorted(used, frame_index)  # -> rows of pixel_values
                 frame_times = used.astype(np.float64) / fps
+                view = view_box(proc)
         if audio is not None and audio.size:
             clips = [audio[int(s * SR):int(e * SR)].astype(np.float32) for s, e in windows]
             mel = fe(clips, sampling_rate=SR, return_tensors="pt")["input_features"]  # (B, 80, 3000)
-        return PreparedClip(windows, duration, pixel_values, frame_index, mel, frame_times)
+        return PreparedClip(windows, duration, pixel_values, frame_index, mel, frame_times, view)
 
     # --- network forward passes (the only part that needs the GPU) ------------
-    def infer(self, clips: list[PreparedClip], device: str = "cpu") -> list[tuple[np.ndarray, np.ndarray, list]]:
-        """Returns (times, activations, objects) per clip. `objects` holds the
-        image classifier's top labels for each sampled frame (empty if the
-        backbone has no classifier head)."""
+    def infer(self, clips: list[PreparedClip], device: str = "cpu") -> list[tuple]:
+        """Returns (times, activations, objects, extras) per clip.
+
+        objects: image classifier's top labels per sampled frame, each with a
+                 coarse "focus" map (where in the frame the top label's evidence is).
+        extras:  {"drivers": {"times", "picture"}, "view": {...}}; any part that
+                 fails is simply left out, it never fails the analysis.
+        """
         torch = self.torch
         F = torch.nn.functional
         _, vit, _, enc = self.backbones
@@ -311,12 +320,25 @@ class TinyTribeRuntime:
                 for c in clips:
                     B = len(c.windows)
                     objects: list = []
+                    extras: dict = {}
                     if c.pixel_values is not None:
-                        pooled = torch.cat([base(pixel_values=c.pixel_values[i:i + 64].to(device)).pooler_output
-                                            for i in range(0, len(c.pixel_values), 64)])
+                        outs = [base(pixel_values=c.pixel_values[i:i + 64].to(device))
+                                for i in range(0, len(c.pixel_values), 64)]
+                        pooled = torch.cat([o.pooler_output for o in outs])
                         vf = pooled[torch.as_tensor(c.frame_index, device=device)]          # (B, 5, 640)
                         if head is not None and c.frame_times is not None:
-                            objects = top_labels(head(pooled).float().softmax(-1).cpu().numpy(), c.frame_times, id2label)
+                            probs = head(pooled).float().softmax(-1).cpu().numpy()
+                            focus = None
+                            try:
+                                fmap = torch.cat([o.last_hidden_state for o in outs]).float().cpu().numpy()
+                                w = head.weight.detach().float().cpu().numpy()
+                                focus = focus_maps(fmap, w, probs.argmax(-1))
+                            except Exception as exc:  # noqa: BLE001 - focus map is optional
+                                _log.warning("focus maps skipped: %s", exc)
+                                focus = None
+                            objects = top_labels(probs, c.frame_times, id2label, focus=focus)
+                            if c.view:
+                                extras["view"] = c.view
                     else:
                         vf = torch.zeros(B, TARGET_T, 640, device=device)
                     if c.mel is not None:
@@ -328,18 +350,52 @@ class TinyTribeRuntime:
                         af = torch.zeros(B, TARGET_T, 384, device=device)
                     tf = torch.zeros(B, TARGET_T, TEXT_DIM, device=device)
                     # Training stored features as float16: round-trip to match.
-                    pred = self.model(tf.half().float(), af.half().float(), vf.half().float(),
-                                      torch.zeros(B, dtype=torch.long, device=device))["prediction"]
-                    results.append((*stitch(c, pred.transpose(1, 2).float().cpu().numpy()), objects))
+                    tf, af, vf = tf.half().float(), af.half().float(), vf.half().float()
+                    sid = torch.zeros(B, dtype=torch.long, device=device)
+                    pred = self.model(tf, af, vf, sid)["prediction"]
+                    full = pred.transpose(1, 2).float().cpu().numpy()                     # (B, 5, n_v)
+                    if c.pixel_values is not None and c.mel is not None:
+                        try:
+                            no_a = self._without(tf, af, vf, sid, drop="audio")
+                            no_v = self._without(tf, af, vf, sid, drop="video")
+                            share = picture_share(full, no_a, no_v)                          # (B, 5)
+                            t_d, d = stitch(c, share[:, :, None])
+                            extras["drivers"] = {"times": t_d, "picture": d[:, 0]}
+                        except Exception as exc:  # noqa: BLE001 - driver track is optional
+                            _log.warning("picture/sound track skipped: %s", exc)
+                    results.append((*stitch(c, full), objects, extras))
             return results
         finally:
             if device != "cpu":
                 for m in nets:
                     m.to("cpu")
 
+    def _without(self, tf, af, vf, sid, drop: str) -> np.ndarray:
+        """Prediction with one input removed, exactly as the model's own training
+        did it (`_modality_dropout` zeroes that modality's tokens). Only the small
+        student is re-run; the backbones are not. Returns (B, 5, n_v)."""
+        m = self.model
+        if not callable(getattr(type(m), "_modality_dropout", None)):
+            raise TypeError("model has no modality dropout")
+        torch = self.torch
+
+        def fixed(t, a, v, _B):
+            return t, (torch.zeros_like(a) if drop == "audio" else a), (torch.zeros_like(v) if drop == "video" else v)
+
+        saved = (m.training, getattr(m, "modality_dropout", 0.0), getattr(m, "stoch_depth_max", 0.0))
+        try:
+            # Top-level flag only: every submodule stays in eval mode. Stochastic
+            # depth is switched off so the pass stays deterministic.
+            m.training, m.modality_dropout, m.stoch_depth_max = True, 1.0, 0.0
+            m._modality_dropout = fixed
+            return m(tf, af, vf, sid)["prediction"].transpose(1, 2).float().cpu().numpy()
+        finally:
+            m.training, m.modality_dropout, m.stoch_depth_max = saved
+            m.__dict__.pop("_modality_dropout", None)
+
     def predict(self, video_path: str | None, audio: np.ndarray | None, duration: float) -> tuple[np.ndarray, np.ndarray]:
         """CPU convenience: prepare + infer one clip."""
-        times, acts, _objects = self.infer([self.prepare(video_path, audio, duration)], "cpu")[0]
+        times, acts, _objects, _extras = self.infer([self.prepare(video_path, audio, duration)], "cpu")[0]
         return times, acts
 
 
@@ -353,15 +409,55 @@ def clean_label(raw: str) -> str:
 
 
 def top_labels(probs: np.ndarray, times: np.ndarray, id2label: dict, k: int = 3,
-               min_p: float = 0.08) -> list[dict]:
-    """Top-k labels per sampled frame: [{"t": s, "labels": [{"name", "p"}]}]."""
+               min_p: float = 0.08, focus: list[str] | None = None) -> list[dict]:
+    """Top-k labels per sampled frame: [{"t": s, "labels": [{"name", "p"}], "focus"?: hex}]."""
     out = []
-    for row, t in zip(probs, times):
+    for n, (row, t) in enumerate(zip(probs, times)):
         idx = np.argsort(row)[::-1][:k]
         labels = [{"name": clean_label(id2label.get(int(i), id2label.get(str(int(i)), str(int(i))))),
                    "p": round(float(row[i]), 3)} for i in idx if row[i] >= min_p]
-        out.append({"t": round(float(t), 2), "labels": labels})
+        item = {"t": round(float(t), 2), "labels": labels}
+        if focus is not None and n < len(focus) and labels:
+            item["focus"] = focus[n]
+        out.append(item)
     return out
+
+
+def focus_maps(fmap: np.ndarray, weight: np.ndarray, classes: np.ndarray) -> list[str]:
+    """Class activation maps: (N, C, h, w) last feature map x classifier row of
+    each frame's top class -> one hex string per frame (row-major, h*w chars,
+    0 = no evidence, f = strongest). Exact for MobileViT: its head is a
+    linear layer on the spatial mean of this map."""
+    cam = np.einsum("nc,nchw->nhw", weight[np.asarray(classes)], fmap)
+    cam = np.maximum(cam, 0.0)
+    peak = cam.reshape(len(cam), -1).max(axis=1)
+    cam = cam / np.where(peak > 0, peak, 1.0)[:, None, None]
+    q = np.clip(np.rint(cam * 15), 0, 15).astype(int)
+    return ["".join("0123456789abcdef"[v] for v in m.ravel()) for m in q]
+
+
+def picture_share(full: np.ndarray, no_audio: np.ndarray, no_video: np.ndarray) -> np.ndarray:
+    """How much the prediction leans on the picture vs the sound, 0-100 per step.
+    Each input's weight = how far the prediction moves when it is removed."""
+    dv = np.abs(full - no_video).mean(axis=-1)
+    da = np.abs(full - no_audio).mean(axis=-1)
+    tot = dv + da
+    return np.where(tot > 1e-9, 100.0 * dv / np.where(tot > 1e-9, tot, 1.0), 50.0)
+
+
+def view_box(proc) -> dict | None:
+    """Fraction of the (square-resized) frame left after the processor's centre crop."""
+    try:
+        size = getattr(proc, "size", None)
+        size = size.get("shortest_edge", size.get("height")) if isinstance(size, dict) else size
+        crop = getattr(proc, "crop_size", None)
+        crop = crop.get("height") if isinstance(crop, dict) else crop
+        if not getattr(proc, "do_center_crop", True) or not size or not crop or crop >= size:
+            return {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}
+        m = round((1 - crop / size) / 2, 4)
+        return {"x0": m, "y0": m, "x1": round(1 - m, 4), "y1": round(1 - m, 4)}
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def stitch(c: PreparedClip, pred: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
