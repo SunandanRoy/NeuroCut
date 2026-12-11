@@ -96,8 +96,11 @@ def extract_features(media: MediaInput, step: float = 0.5) -> Features:
             hists = np.stack([np.histogram(f, bins=16, range=(0, 1))[0] for f in frames]).astype(np.float64)
             hists /= hists.sum(axis=1, keepdims=True) + 1e-9
             hd = np.concatenate([[0.0], 0.5 * np.abs(np.diff(hists, axis=0)).sum(axis=1)])
-            thr = max(0.35, float(np.median(hd) + 4 * np.std(hd)))
-            cut_frames = (hd > thr).astype(np.float64)
+            # A hard cut changes either the tonal histogram or (for shots with
+            # similar tones) almost every pixel at once; motion changes neither as abruptly.
+            thr = max(0.25, float(np.median(hd) + 4 * np.std(hd)))
+            dthr = max(0.12, float(np.median(diff) + 8 * np.std(diff)))
+            cut_frames = ((hd > thr) | (diff > dthr)).astype(np.float64)
             gy, gx = np.gradient(frames, axis=(1, 2))
             edges = (np.hypot(gx, gy) > 0.08).mean(axis=(1, 2))
             motion = _resample(ft, diff, t)

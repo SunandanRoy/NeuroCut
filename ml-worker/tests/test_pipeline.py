@@ -192,3 +192,16 @@ def test_result_carries_objects_and_scene_track(sample_video):
     assert any(abs(c - 3.0) < 1.0 for c in sc["cuts"])  # testsrc -> red cut at 3 s
     assert len(sc["motion"]) == len(sc["loudness"]) == len(sc["speech_rate"]) == len(v["times"])
     assert all(0 <= x <= 100 for x in sc["motion"] + sc["loudness"])
+
+
+def test_cut_detected_when_tones_are_similar(tmp_path):
+    import subprocess
+
+    out = tmp_path / "bars.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=15:duration=4",
+                    "-f", "lavfi", "-i", "smptebars=size=320x180:rate=15:duration=4",
+                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]", str(out)], check=True)
+    pm = preprocess(str(out))
+    f = features.extract_features(MediaInput("A", pm.duration_s, pm.video_path, pm.audio_path))
+    cuts = f.t[f.cuts > 0]
+    assert len(cuts) == 1 and abs(cuts[0] - 4.0) < 0.6
